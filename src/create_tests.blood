@@ -1,0 +1,83 @@
+namespace normie
+
+test "a new row comes back with what the database filled in" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        open_shop()?
+        let first = Purse.create(Purse.New { shop: "a", user_id: 1 }).run()?
+        assert first == Purse { id: 1, shop: "a", user_id: 1, coins: 100, opened_on: "today", note: .None }
+        let second = Purse.create(Purse.New { id: .Some(7), shop: "'); DROP TABLE purses; --", user_id: 2, coins: -3, opened_on: .Some("friday"), note: .Some("hi") }).run()?
+        assert second == Purse { id: 7, shop: "'); DROP TABLE purses; --", user_id: 2, coins: -3, opened_on: "friday", note: .Some("hi") }
+        assert find<Purse>().all()? == [first, second]
+        assert Member.create(Member.New { member: 5 }).run()? == Member { member: 5, vip: false, motto: "it's \"$5\"" }
+        // Nothing given at all.
+        assert Ticket.create(Ticket.New {}).run()? == Ticket { id: 1, seat: .None }
+    }
+}
+
+test "a row that can't be created" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        open_shop()?
+        let _ = purse("a", 1, 5).run()?
+        assert (try purse("a", 1, 6).run()) is .Err(.UniqueViolation)
+        // SQL has no numbers this big.
+        assert (try purse("a", std.u64.MAX, 6).run()) is .Err(.Usage)
+        assert purses()? == "a1:5"
+    }
+}
+
+test "create unless it's taken" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        open_shop()?
+        let c = Purse.c()
+        assert purse("a", 1, 5).unless_taken(c.shop.with(c.user_id)).run()?.is_some()
+        assert purse("a", 1, 6).unless_taken(c.shop.with(c.user_id)).run()? == .None
+        assert purse("b", 1, 7).unless_taken(c.shop.with(c.user_id)).run()?.is_some()
+        assert purses()? == "a1:5 b1:7"
+        assert Ticket.create(Ticket.New { seat: .Some(4) }).unless_taken(Ticket.c().seat).run()?.is_some()
+        assert Ticket.create(Ticket.New { seat: .Some(4) }).unless_taken(Ticket.c().seat).run()?.is_none()
+        // Another reason to refuse the row is still an error.
+        assert (try Purse.create(Purse.New { id: .Some(1), shop: "z", user_id: 9 }).unless_taken(c.shop.with(c.user_id)).run()) is .Err(.UniqueViolation)
+    }
+}
+
+test "create or update" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        open_shop()?
+        let c = Purse.c()
+        let both = c.shop.with(c.user_id)
+        assert purse("a", 1, 10).or_update(both, [c.coins.add(10)]).run()?.coins == 10
+        let now = purse("a", 1, 10).or_update(both, [c.coins.add(10), c.note.to("again")]).run()?
+        assert now == Purse { id: 1, shop: "a", user_id: 1, coins: 20, opened_on: "today", note: .Some("again") }
+        assert purse("b", 1, 1).or_update(both, [c.coins.add(10)]).run()?.id == 2
+        assert Member.create(Member.New { member: 5 }).or_update(Member.c().member, [Member.c().vip.to(true)]).run()?.vip == false
+        assert Member.create(Member.New { member: 5 }).or_update(Member.c().member, [Member.c().vip.to(true)]).run()?.vip
+        assert (try purse("a", 1, 1).or_update(both, []).run()) is .Err(.Usage)
+        assert (try purse("a", 1, 1).or_update(both, [Member.c().vip.to(true)]).run()) is .Err(.Usage)
+        assert purses()? == "a1:20 b1:1"
+    }
+}
+
+test "create many" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        open_shop()?
+        assert create_many<Purse.New>([])? == 0
+        assert create_many([new_purse("a", 1, 5)])? == 1
+        // Rows that leave out different columns.
+        assert create_many([
+            Ticket.New {},
+            Ticket.New {},
+            Ticket.New { id: .Some(10) },
+            Ticket.New { seat: .Some(3) },
+            Ticket.New { id: .Some(20), seat: .Some(4) },
+        ])? == 5
+        assert [t.id for t in find<Ticket>().all()?] == [1, 2, 10, 11, 20]
+        // More than one query takes, and then one too many: all or nothing.
+        let crowd: Vec<Purse.New> = [new_purse("b", i, i.to_i64()) for i in 1..=10_000]
+        provide { sql.QueryBudget(4) } { assert create_many(crowd)? == 10_000 }
+        assert find<Purse>().count()? == 10_001 && find<Purse>().filter(Purse.c().user_id.eq(9_999)).one()?.coins == 9_999
+        let more: Vec<Purse.New> = [new_purse("c", i, 0) for i in 1..=10_000]
+        more.push(new_purse("a", 1, 0))
+        assert (try create_many(more)) is .Err(.UniqueViolation)
+        assert find<Purse>().count()? == 10_001
+    }
+}

@@ -1,0 +1,24 @@
+namespace normie
+
+priv fn plain(field: str, kind: str) -> ColumnInfo {
+    ColumnInfo { field: field.clone(), column: field.clone(), kind: kind.clone(), optional: false, unique: false, references: .None, name: "", back: "" }
+}
+
+test "a model is its table" {
+    assert User.model() == ModelInfo { table: "users", key: KeyInfo { table: "users", column: "id", kind: "i64" }, columns: [
+        ColumnInfo { unique: true, ..plain("id", "i64") },
+        plain("name", "str"),
+        ColumnInfo { optional: true, ..plain("bio", "str") },
+    ] }
+}
+
+test "a model knows its foreign keys and columns by other names" {
+    let post = Post.model()
+    assert post.find("user_id") == .Some(ColumnInfo { references: .Some(User.model().key), name: "author", back: "posts", ..plain("user_id", "i64") })
+    assert post.find("views") == .Some(ColumnInfo { column: "viewCount", ..plain("views", "i64") })
+    assert Settings.model().key.column == "user_id"
+    // Named after the field when it says nothing, and free to point at its own table.
+    let comment = Comment.model()
+    assert comment.find("post_id") == .Some(ColumnInfo { references: .Some(post.key), name: "post", back: "comments", ..plain("post_id", "i64") })
+    assert comment.find("parent_id") == .Some(ColumnInfo { optional: true, references: .Some(comment.key), name: "parent", back: "answers", ..plain("parent_id", "i64") })
+}

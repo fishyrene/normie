@@ -1,0 +1,104 @@
+/// Changing and deleting rows.
+namespace normie
+
+/// Changes, still to be made.
+pub linear struct Update<S> {
+    pub filters: Vec<sql.Query>,
+    pub changes: Vec<Change>,
+}
+/// Rows to delete, still there.
+pub linear struct Delete<M> { pub filters: Vec<sql.Query> }
+
+/// Changes the rows that pass `q`. `S` is a model, or a shape to see the changed rows in:
+///
+/// ```blood
+/// let c = Purse.c()
+/// let paid = normie.update<Purse>(c.user_id.eq(5)).filter(c.coins.ge(50)).set(c.coins.sub(50)).run()? == 1
+/// ```
+///
+/// That is one step for the database, so nobody can spend the same coins twice. To change every row
+/// there is, say so with `normie.any()`.
+pub fn update<S: Shape>(q: sql.Query) -> Update<S> { Update { filters: [q.clone()], changes: [] } }
+
+/// Only rows that pass `q`, and every other filter given.
+pub fn Update.filter<S>(move u: Update<S>, q: sql.Query) -> Update<S> {
+    u.filters.push(q.clone())
+    u
+}
+pub fn Update.set<S>(move u: Update<S>, c: Change) -> Update<S> {
+    u.changes.push(c.clone())
+    u
+}
+
+/// Makes the changes, and says how many rows passed the filters. Fails `Usage` when nothing was
+/// `set`.
+pub fn Update.run<S: Shape>(move u: Update<S>) -> u64 needs { sql.Db } fails { sql.Error } { u.statement()?.exec()?.to_u64() }
+/// Makes the changes, and returns the rows as they are now, in no particular order.
+pub fn Update.all<S: Shape>(move u: Update<S>) -> Vec<S> needs { sql.Db } fails { sql.Error } {
+    run_returning<S>(u.statement()?)?
+}
+/// Changes one row, and returns it as it is now. When none passes the filters it fails `NotFound`,
+/// and when more do, it fails `Decode` and changes none of them.
+pub fn Update.one<S: Shape>(move u: Update<S>) -> S needs { sql.Db } fails { sql.Error } {
+    run_one<S>(u.statement()?)?
+}
+
+priv fn Update.statement<S: Shape>(move u: Update<S>) -> sql.Query fails { sql.Error } {
+    let Update { filters, changes } = move u
+    let table = S.plan().table
+    sql"UPDATE ${sql.ident(table)} SET ${set_list(table, changes)?} ${where_some(filters)?}"
+}
+
+/// Deletes the rows that pass `q`. To delete every row there is, say so with `normie.any()`.
+///
+/// ```blood
+/// let gone = normie.delete<Post>(Post.c().id.eq(5)).run()? == 1
+/// ```
+pub fn delete<M: Model + Shape>(q: sql.Query) -> Delete<M> { Delete { filters: [q.clone()] } }
+
+/// Only rows that pass `q`, and every other filter given.
+pub fn Delete.filter<M>(move d: Delete<M>, q: sql.Query) -> Delete<M> {
+    d.filters.push(q.clone())
+    d
+}
+/// Deletes the rows, and says how many.
+pub fn Delete.run<M: Model + Shape>(move d: Delete<M>) -> u64 needs { sql.Db } fails { sql.Error } { d.statement()?.exec()?.to_u64() }
+/// Deletes the rows, and returns them as they were, in no particular order.
+pub fn Delete.all<M: Model + Shape>(move d: Delete<M>) -> Vec<M> needs { sql.Db } fails { sql.Error } {
+    run_returning<M>(d.statement()?)?
+}
+/// Deletes one row, and returns it as it was. When none passes the filters it fails `NotFound`, and
+/// when more do, it fails `Decode` and deletes none of them.
+pub fn Delete.one<M: Model + Shape>(move d: Delete<M>) -> M needs { sql.Db } fails { sql.Error } {
+    run_one<M>(d.statement()?)?
+}
+
+priv fn Delete.statement<M: Shape>(move d: Delete<M>) -> sql.Query fails { sql.Error } {
+    let Delete { filters } = move d
+    sql"DELETE FROM ${sql.ident(M.plan().table)} ${where_some(filters)?}"
+}
+
+/// `WHERE ...`. Fails `Usage` when every filter is empty, which is more likely a mistake than a wish
+/// to touch the whole table.
+priv fn where_some(filters: [sql.Query]) -> sql.Query fails { sql.Error } {
+    for q in filters { if !q.is_empty() { return sql.where_all(filters) } }
+    fail .Usage
+}
+
+/// Runs a statement that writes, and reads the rows it wrote.
+priv fn run_returning<S: Shape>(q: sql.Query) -> Vec<S> needs { sql.Db } fails { sql.Error } {
+    let plan = S.plan()
+    read_all<S>(plan, run_query(.Returning, sql"$q RETURNING ${ident_list(plan.columns)}")?)?
+}
+/// The same for one row. With more or less than one, nothing is written.
+priv fn run_one<S: Shape>(q: sql.Query) -> S needs { sql.Db } fails { sql.Error } {
+    let id = sql.Db.begin(.Immediate)?
+    let kept = false
+    defer { if !kept { let _ = (try sql.Db.rollback(id)).ok() } }
+    let rows = provide { sql.InTx(id) } { run_returning<S>(q)? }
+    if rows.len() > 1 { fail .Decode }
+    let row = rows.pop() catch { std.NotFound {} => fail .NotFound }
+    sql.Db.commit(id)?
+    kept = true
+    row
+}

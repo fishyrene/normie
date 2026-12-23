@@ -1,0 +1,161 @@
+/// Creating rows.
+namespace normie
+
+/// One column of a new row. With no value, the database fills it in.
+pub struct Given {
+    pub column: str,
+    pub value: Option<sql.Query>,
+}
+
+/// What `create` takes: `Post.New` for a `Post`. It has a field for each column, and those that may
+/// be left out have a default. `@derive(normie.Model)` writes it.
+pub trait New {
+    fn table() -> str
+    fn values(n: Self) -> Vec<Given>
+}
+
+/// A new row, still to be created. `Post.create(...)` makes one:
+///
+/// ```blood
+/// let post = Post.create(Post.New { author_id: 1, title: "Hello" }).run()?
+/// ```
+///
+/// The compiler refuses one that is never `run`, like every write in normie that has yet to happen.
+pub linear struct Create<M> {
+    pub table: str,
+    pub values: Vec<Given>,
+}
+/// A new row that gives way to one that is there already.
+pub linear struct CreateUnlessTaken<M> {
+    pub table: str,
+    pub values: Vec<Given>,
+    pub unique: Vec<str>,
+}
+/// A new row, or changes to one that is there already.
+pub linear struct CreateOrUpdate<M> {
+    pub table: str,
+    pub values: Vec<Given>,
+    pub unique: Vec<str>,
+    pub changes: Vec<Change>,
+}
+
+/// What no two rows share: a column, or several together, as in `c.guild_id.with(c.user_id)`. The
+/// database needs a `UNIQUE` or a primary key on exactly these.
+pub trait Unique { fn columns(u: Self) -> Vec<str> }
+
+/// Columns that are unique together.
+pub struct Together { pub columns: Vec<str> }
+
+impl<T> Unique for Column<T> { fn columns(u: Column<T>) -> Vec<str> { [u.name.clone()] } }
+impl Unique for Together { fn columns(u: Together) -> Vec<str> { u.columns.clone() } }
+
+pub fn Column.with<T, U>(c: Column<T>, other: Column<U>) -> Together { Together { columns: [c.name.clone(), other.name.clone()] } }
+pub fn Together.with<T>(move t: Together, other: Column<T>) -> Together {
+    t.columns.push(other.name.clone())
+    t
+}
+
+pub fn normie.internal.given<T: sql.ToVal>(column: str, x: T) -> Given { Given { column: column.clone(), value: .Some(sql.bind(x)) } }
+pub fn normie.internal.given_or_default<T: sql.ToVal>(column: str, x: Option<T>) -> Given {
+    match x {
+        .Some(value) => normie.internal.given(column, value)
+        .None => Given { column: column.clone(), value: .None }
+    }
+}
+/// What `Post.create` does.
+pub fn Create.of<M, N: New>(n: N) -> Create<M> { Create { table: N.table(), values: N.values(n) } }
+
+/// Creates the row, and returns it with everything the database filled in. Fails `UniqueViolation`
+/// when another row has its key, or a value that has to be unique.
+pub fn Create.run<M: Model + Shape>(move c: Create<M>) -> M needs { sql.Db } fails { sql.Error } {
+    let Create { table, values } = move c
+    let made = run_returning<M>(insert(table, values))?
+    made.pop() catch { std.NotFound {} => fail .Internal }
+}
+
+/// Leaves things as they are when a row with the same `unique` is there already:
+///
+/// ```blood
+/// let tag = Tag.create(new).unless_taken(Tag.c().guild_id.with(Tag.c().name)).run()?
+/// ```
+pub fn Create.unless_taken<M, U: Unique>(move c: Create<M>, unique: U) -> CreateUnlessTaken<M> {
+    let Create { table, values } = move c
+    CreateUnlessTaken { table, values, unique: Unique.columns(unique) }
+}
+/// The new row, or `None` when it was taken.
+pub fn CreateUnlessTaken.run<M: Model + Shape>(move c: CreateUnlessTaken<M>) -> Option<M> needs { sql.Db } fails { sql.Error } {
+    let CreateUnlessTaken { table, values, unique } = move c
+    let made = run_returning<M>(sql"${insert(table, values)} ${conflict(unique)} DO NOTHING")?
+    (try made.pop()).ok()
+}
+
+/// Changes the row with the same `unique` instead, when there is one:
+///
+/// ```blood
+/// let purse = Purse.create(Purse.New { user_id, coins: 100 }).or_update(c.user_id, [c.coins.add(100)]).run()?
+/// ```
+///
+/// It is one step for the database, so two of these at once can't create two rows or lose a change.
+pub fn Create.or_update<M, U: Unique>(move c: Create<M>, unique: U, changes: [Change]) -> CreateOrUpdate<M> {
+    let Create { table, values } = move c
+    CreateOrUpdate { table, values, unique: Unique.columns(unique), changes: [x.clone() for x in changes] }
+}
+/// The row as it is now, new or changed.
+pub fn CreateOrUpdate.run<M: Model + Shape>(move c: CreateOrUpdate<M>) -> M needs { sql.Db } fails { sql.Error } {
+    let CreateOrUpdate { table, values, unique, changes } = move c
+    let set = set_list(table, changes)?
+    let made = run_returning<M>(sql"${insert(table, values)} ${conflict(unique)} DO UPDATE SET $set")?
+    made.pop() catch { std.NotFound {} => fail .Internal }
+}
+
+/// Creates many rows at once, and says how many. Either all of them are created or none.
+///
+/// ```blood
+/// let _ = normie.create_many([Tag.New { name: n.clone() } for n in names])?
+/// ```
+pub fn create_many<N: New>(news: [N]) -> u64 needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<Vec<Given>> = [N.values(n) for n in news]
+    let inserts: Vec<sql.Query> = []
+    let start: u64 = 0
+    while start < rows.len() {
+        // One query takes rows that give the same columns, as many as fit.
+        let columns = given_columns(rows[start])
+        let most = if columns.is_empty() { 1 } else { MANY_TOKENS / (columns.len() * 2 + 2) + 1 }
+        let end = start + 1
+        while end < rows.len() && end - start < most && given_columns(rows[end]) == columns { end += 1 }
+        inserts.push(insert_rows(N.table(), rows[start..end], columns))
+        start = end
+    }
+    if inserts.is_empty() { return 0 }
+    if inserts.len() == 1 { return inserts[0].exec()?.to_u64() }
+    sql.tx_write { mut tx =>
+        let made: u64 = 0
+        for q in inserts { made += tx.exec(q)?.to_u64() }
+        made
+    }?
+}
+/// Blood's SQLite reads queries of up to 32768 tokens. A row of three is `(?, ?, ?),`: 8 of them.
+priv const MANY_TOKENS: u64 = 30_000
+
+priv fn given_columns(row: Vec<Given>) -> Vec<str> { [v.column.clone() for v in row if v.value.is_some()] }
+
+priv fn insert(table: str, row: Vec<Given>) -> sql.Query { insert_rows(table, [row.clone()], given_columns(row)) }
+
+priv fn insert_rows(table: str, rows: [Vec<Given>], columns: Vec<str>) -> sql.Query {
+    if columns.is_empty() { return sql"INSERT INTO ${sql.ident(table)} DEFAULT VALUES" }
+    let lines: Vec<sql.Query> = []
+    for row in rows {
+        let values: Vec<sql.Query> = []
+        for v in row {
+            if v.value is .Some(value) { values.push(value.clone()) }
+        }
+        lines.push(sql"(${sql.join_queries(values, ", ")})")
+    }
+    sql"INSERT INTO ${sql.ident(table)} (${ident_list(columns)}) VALUES ${sql.join_queries(lines, ", ")}"
+}
+
+priv fn conflict(unique: Vec<str>) -> sql.Query { sql"ON CONFLICT (${ident_list(unique)})" }
+priv fn ident_list(names: Vec<str>) -> sql.Query {
+    let idents: Vec<sql.Query> = [sql.ident(n) for n in names]
+    sql.join_queries(idents, ", ")
+}

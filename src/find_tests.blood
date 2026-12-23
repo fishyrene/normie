@@ -1,0 +1,133 @@
+namespace normie
+
+fn titles(q: sql.Query) -> str needs { sql.Db } fails { sql.Error } {
+    std.text.join([p.title.clone() for p in find<Post>().filter(q).all()?], " ")
+}
+fn names(q: sql.Query) -> str needs { sql.Db } fails { sql.Error } {
+    std.text.join([u.name.clone() for u in find<Name>().filter(q).all()?], " ")
+}
+
+test "filters" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        open_blog()?
+        let p = Post.c()
+        let u = User.c()
+        assert titles(p.title.eq("two"))? == "two" && titles(p.title.ne("two"))? == "one three"
+        assert titles(p.views.gt(5))? == "two three" && titles(p.views.ge(5))? == "one two three"
+        assert titles(p.views.lt(7))? == "one" && titles(p.views.le(7))? == "one three"
+        assert titles(p.id.one_of([3, 1]))? == "one three" && titles(p.id.one_of([]))? == ""
+        assert titles(p.editor_id.is_null())? == "one" && titles(p.editor_id.is_not_null())? == "two three"
+        // The column of an Option takes the value itself.
+        assert titles(p.editor_id.eq(2))? == "two"
+        assert names(u.name.like("%b%"))? == "bob" && names(u.name.starts_with("a"))? == "ada"
+        assert names(sql.or_all([u.name.eq("ada"), u.bio.is_null()]))? == "ada bob"
+        // A filter written by hand, with a column in it.
+        assert titles(sql"${p.views} % ${2i64} = 1")? == "one three"
+    }
+}
+
+test "text to look for is only text" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        open_blog()?
+        let bio = User.c().bio
+        assert names(bio.contains("100%"))? == "eve" && names(bio.contains("%"))? == "eve" && names(bio.contains("_"))? == "" && names(bio.contains("!"))? == ""
+        assert names(bio.like("%"))? == "ada eve"
+        assert names(User.c().name.eq("' OR 1 = 1 --"))? == ""
+    }
+}
+
+test "filters look across relations" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        open_blog()?
+        let (u, p, c) = (User.c(), Post.c(), Comment.c())
+        assert names(u.id.linked(p.user_id, p.views.gt(10)))? == "ada"
+        assert names(u.id.linked(p.user_id, any()))? == "ada bob" && names(u.id.unlinked(p.user_id, any()))? == "eve"
+        assert titles(p.user_id.linked(u.id, u.name.eq("bob")))? == "three"
+        // Through two relations: people with a post that somebody thought was nice.
+        assert names(u.id.linked(p.user_id, p.id.linked(c.post_id, c.body.eq("nice"))))? == "ada"
+        // Posts without an editor count as unlinked.
+        assert titles(p.editor_id.unlinked(u.id, u.name.eq("bob")))? == "one three"
+        // A table that points at itself.
+        assert find<Comment>().filter(c.id.linked(c.parent_id, any())).count()? == 1
+    }
+}
+
+test "order, limit and offset" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        open_blog()?
+        let p = Post.c()
+        assert [x.id for x in find<Post>().order(p.views.desc()).all()?] == [2, 3, 1]
+        // Equal rows go by key, and orders add up.
+        assert [x.id for x in find<Post>().order(p.user_id.desc()).all()?] == [3, 1, 2]
+        assert [x.id for x in find<Post>().order(p.user_id.asc()).order(p.views.desc()).all()?] == [2, 1, 3]
+        assert [x.id for x in find<Post>().limit(2).all()?] == [1, 2]
+        assert [x.id for x in find<Post>().limit(2).offset(2).all()?] == [3]
+        assert [x.id for x in find<Post>().offset(1).all()?] == [2, 3]
+        assert find<Post>().limit(0).all()?.is_empty()
+        assert find<Post>().limit(std.u64.MAX).all()?.len() == 3
+        assert find<Post>().filter(p.views.lt(10)).limit(1).count()? == 2
+    }
+}
+
+test "one row or none" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        open_blog()?
+        let p = Post.c()
+        assert get<Name, i64>(2)? == .Some(name("bob")) && get<Name, i64>(9)? == .None
+        assert find<Post>().order(p.views.desc()).first()?.is_some() && find<Post>().filter(p.views.lt(0)).first()? == .None
+        assert find<Post>().limit(0).first()? == .None
+        assert find<Post>().filter(p.title.eq("one")).one()?.id == 1
+        assert (try find<Post>().filter(p.views.lt(0)).one()) is .Err(.NotFound)
+        assert (try find<Post>().one()) is .Err(.Decode)
+    }
+}
+
+test "nothing found asks for no relations" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        open_blog()?
+        provide { sql.QueryBudget(1) } { assert find<Author>().filter(User.c().id.eq(9)).all()?.is_empty() }
+    }
+}
+
+test "a relation of many rows is read in batches" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        open_blog()?
+        sql.exec_script("DELETE FROM comments; DELETE FROM posts; DELETE FROM settings; DELETE FROM users")?
+        let _ = sql.insert_many("users", ["id", "name"], [i for i in 1..=10_000]) { i, values => {
+            values.push(sql.int(i.to_i64()))
+            values.push(sql.text("u$i"))
+        } }?
+        let _ = sql"INSERT INTO posts(id, user_id, title) SELECT id * 2, id, 'even' FROM users".exec()?
+        let _ = sql"INSERT INTO posts(id, user_id, title) SELECT id * 2 - 1, id, 'odd' FROM users".exec()?
+        // Users, and their posts in three batches.
+        provide { sql.QueryBudget(4) } {
+            let all = find<Titles>().all()?
+            assert all.len() == 10_000
+            for user in all { assert user.posts == [Title { title: "odd" }, Title { title: "even" }] }
+        }
+        // Many rows that share one value take one query.
+        provide { sql.QueryBudget(2) } { assert find<Signed>().filter(Post.c().user_id.le(1000)).all()?.len() == 2000 }
+    }
+}
+@derive(normie.Shape, Eq)
+@normie.Shape(of: Post.model)
+struct Title { title: str }
+@derive(normie.Shape, Eq)
+@normie.Shape(of: User.model)
+struct Titles { posts: Vec<Title> }
+@derive(normie.Shape, Eq)
+@normie.Shape(of: Post.model)
+struct Signed { author: Name }
+
+test "reads inside a transaction see its writes" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        open_blog()?
+        let failed = try sql.tx_write { mut tx =>
+            let _ = tx.exec(sql"INSERT INTO posts(user_id, title) VALUES (3, 'four')")?
+            provide { sql.InTx(tx.id()) } { assert find<Titles>().filter(User.c().id.eq(3)).one()?.posts == [Title { title: "four" }] }
+            fail sql.Error.Usage
+        }
+        assert failed is .Err(.Usage)
+        assert find<Post>().count()? == 3
+    }
+}

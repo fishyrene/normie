@@ -1,0 +1,49 @@
+/// Changes to columns, for `update` and `or_update`.
+namespace normie
+
+/// A new value for a column: `Post.c().title.to("Hello")`.
+pub struct Change {
+    pub table: str,
+    pub column: str,
+    pub value: sql.Query,
+}
+
+/// Types that `add` and `sub` work with.
+pub trait Number {}
+impl Number for i8 {}
+impl Number for i16 {}
+impl Number for i32 {}
+impl Number for i64 {}
+impl Number for u8 {}
+impl Number for u16 {}
+impl Number for u32 {}
+impl Number for u64 {}
+impl Number for f32 {}
+impl Number for f64 {}
+
+pub fn Column.to<T: sql.ToVal>(c: Column<T>, x: T) -> Change { c.to_sql(sql.bind(x)) }
+/// The value, or `NULL` for `None`.
+pub fn Column.to_option<T: sql.ToVal>(c: Column<T>, x: Option<T>) -> Change { c.to_sql(sql.bind(x)) }
+pub fn Column.to_null<T>(c: Column<T>) -> Change { c.to_sql(sql"NULL") }
+/// What the database works out from `q`: `c.title.to_sql(sql"upper(${c.title})")`.
+pub fn Column.to_sql<T>(c: Column<T>, q: sql.Query) -> Change { Change { table: c.table.clone(), column: c.name.clone(), value: q.clone() } }
+/// Adds `n` to what is there, in the database, so that changes made at the same time all count. A
+/// `NULL` stays one. SQLite turns a sum that doesn't fit in an `i64` into an `f64`: filter with `le`
+/// where numbers may get that far.
+pub fn Column.add<T: Number + sql.ToVal>(c: Column<T>, n: T) -> Change { c.to_sql(sql"$c + ${sql.bind(n)}") }
+/// Takes `n` from what is there, like `add`. It can go below zero: filter with `ge(n)` where it may
+/// not.
+pub fn Column.sub<T: Number + sql.ToVal>(c: Column<T>, n: T) -> Change { c.to_sql(sql"$c - ${sql.bind(n)}") }
+
+/// What goes after `SET`. Fails `Usage` when there is nothing to change, when a column changes twice,
+/// and for a column of another table.
+priv fn set_list(table: str, changes: [Change]) -> sql.Query fails { sql.Error } {
+    if changes.is_empty() { fail .Usage }
+    let seen: Set<str> = Set.new()
+    let out: Vec<sql.Query> = []
+    for c in changes {
+        if c.table != table || !seen.insert(c.column.clone()) { fail .Usage }
+        out.push(sql"${sql.ident(c.column)} = ${c.value}")
+    }
+    sql.join_queries(out, ", ")
+}

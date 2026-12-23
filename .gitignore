@@ -1,0 +1,4 @@
+.blood/
+dist/
+.DS_Store
+.env

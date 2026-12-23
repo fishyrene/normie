@@ -1,0 +1,95 @@
+/// Models: a struct for each table.
+namespace normie
+
+/// A model's key, or where a foreign key points.
+@derive(Eq, Show)
+pub struct KeyInfo {
+    pub table: str,
+    pub column: str,
+    /// The type of the field, as written: `i64`, `str`, `shop.Sku`.
+    pub kind: str,
+}
+
+@derive(Eq, Show)
+pub struct ColumnInfo {
+    pub field: str,
+    pub column: str,
+    /// The type of the field without its `Option`.
+    pub kind: str,
+    pub optional: bool,
+    pub unique: bool,
+    pub references: Option<KeyInfo>,
+    /// What shapes call the row this foreign key points at.
+    pub name: str,
+    /// What shapes of the other model call the rows that point at them.
+    pub back: str,
+}
+
+/// A table, as data.
+@derive(Eq, Show)
+pub struct ModelInfo {
+    pub table: str,
+    pub key: KeyInfo,
+    pub columns: Vec<ColumnInfo>,
+}
+
+pub fn ModelInfo.find(m: ModelInfo, field: str) -> Option<ColumnInfo> {
+    for c in m.columns { if c.field == field { return .Some(c.clone()) } }
+    .None
+}
+
+/// What `@normie.Model(...)` takes. `table` goes on the struct, the rest on its fields.
+///
+/// - `table`: the table's name. Always needed.
+/// - `column`: the column's name, when it isn't the field's.
+/// - `key: true`: the primary key, when it isn't the field called `id`.
+/// - `unique: true`: no two rows share this value.
+/// - `given: true`: a whole number as the key that you always give yourself, such as an id from
+///   Discord. Otherwise the database picks one when it is left out.
+/// - `default`: what the database puts in a column that is left out, as SQL: `"CURRENT_TIMESTAMP"`.
+///   A plain value goes on the field itself: `views: i64 = 0`.
+/// - `references`: the table and column that a foreign key points at, as `"users.id"`.
+/// - `name`: what to call the row a foreign key points at. `author_id` is `author` by itself.
+/// - `back`: what the other model calls the rows that point at it.
+pub struct ModelAttrs {
+    pub table: str = "",
+    pub column: str = "",
+    pub key: bool = false,
+    pub unique: bool = false,
+    pub given: bool = false,
+    pub default: str = "",
+    pub references: str = "",
+    pub name: str = "",
+    pub back: str = "",
+}
+
+@deriver(derive_model,
+    attrs: ModelAttrs,
+    outputs: ["default", "struct {T}.Cols", "struct {T}.New", "const {T}NormiePlan", "fn {T}.c", "fn {T}.model", "fn {T}.create", "impl New for {T}.New", "impl Shape for {T}"],
+    uses: [Column, Create, New, ModelInfo, Plan, ColumnInfo, Shape, std.Vec, std.Option, normie.internal.typed_column, normie.internal.key, normie.internal.model, normie.internal.column,
+        normie.internal.foreign, normie.internal.column_part, normie.internal.plan, normie.internal.cell, normie.internal.given, normie.internal.given_or_default, normie.Create.of],
+)
+/// Makes a struct a table:
+///
+/// ```blood
+/// @derive(normie.Model)
+/// @normie.Model(table: "posts")
+/// struct Post {
+///     id: i64
+///     @normie.Model(references: "users.id", name: "author", back: "posts") user_id: i64
+///     title: str
+/// }
+/// ```
+///
+/// It adds `Post.c()`, the columns for filters, `Post.model`, for shapes, and `Post.create`, which
+/// takes a `Post.New`. A model is also a shape of its own, with every column in it.
+pub trait Model { fn model() -> ModelInfo }
+
+pub fn normie.internal.key(table: str, column: str, kind: str) -> KeyInfo { KeyInfo { table: table.clone(), column: column.clone(), kind: kind.clone() } }
+pub fn normie.internal.column(field: str, column: str, kind: str, optional: bool, unique: bool) -> ColumnInfo {
+    ColumnInfo { field: field.clone(), column: column.clone(), kind: kind.clone(), optional, unique, references: .None, name: "", back: "" }
+}
+pub fn normie.internal.foreign(move c: ColumnInfo, table: str, column: str, name: str, back: str) -> ColumnInfo {
+    ColumnInfo { references: .Some(KeyInfo { table: table.clone(), column: column.clone(), kind: c.kind.clone() }), name: name.clone(), back: back.clone(), ..c }
+}
+pub fn normie.internal.model(move key: KeyInfo, move columns: Vec<ColumnInfo>) -> ModelInfo { ModelInfo { table: key.table.clone(), key, columns } }

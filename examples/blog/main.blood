@@ -1,0 +1,70 @@
+/// Prints a small blog: `blood run blog.main`.
+namespace blog
+
+/// What the front page shows of a post.
+@derive(normie.Shape)
+@normie.Shape(of: Post.model)
+struct Article {
+    title: str
+    views: i64
+    author: Byline
+    comments: Vec<Remark>
+}
+
+@derive(normie.Shape)
+@normie.Shape(of: User.model)
+struct Byline { name: str, bio: Option<str> }
+
+@derive(normie.Shape)
+@normie.Shape(of: Comment.model)
+struct Remark { body: str, author: Byline }
+
+fn front_page() -> Vec<Article> needs { sql.Db } fails { sql.Error } {
+    normie.find<Article>().order(Post.c().views.desc()).limit(10).all()?
+}
+
+/// People who wrote about something.
+fn writers_on(topic: str) -> Vec<Byline> needs { sql.Db } fails { sql.Error } {
+    normie.find<Byline>().filter(User.c().id.linked(Post.c().author_id, Post.c().title.contains(topic))).all()?
+}
+
+fn publish(author_id: i64, title: str) -> Post needs { sql.Db } fails { sql.Error } {
+    Post.create(Post.New { author_id, title: title.clone() }).run()?
+}
+
+/// Counts a visit. Visits at the same moment all count.
+fn visit(post_id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = normie.update<Post>(Post.c().id.eq(post_id)).set(Post.c().views.add(1)).run()?
+}
+
+/// Removes a post with its comments, and says which one it was. Either all of it goes or nothing.
+fn remove(post_id: i64) -> Post needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+        let _ = normie.delete<Comment>(Comment.c().post_id.eq(post_id)).run()?
+        normie.delete<Post>(Post.c().id.eq(post_id)).one()?
+    } }?
+}
+
+fn blog_text() -> str needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate(MIGRATIONS)?
+    let post = publish(2, "Tea and Blood")?
+    for _ in 0..15 { visit(post.id)? }
+    let out = "Removed: ${remove(3)?.title}\n"
+    for post in front_page()? {
+        out.push("${post.title}, by ${post.author.name} (${post.author.bio ?? "no bio"}), ${post.views} views\n")
+        for c in post.comments { out.push("    ${c.author.name}: ${c.body}\n") }
+    }
+    for person in writers_on("Blood")? { out.push("${person.name} wrote about Blood\n") }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let text = try { provide { sql.sqlite.Memory } { blog_text()? } } catch { e => {
+            std.sys.Stdio.eprintln("The blog broke: $e")
+            return 1
+        } }
+        std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}

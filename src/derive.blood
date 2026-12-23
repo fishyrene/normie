@@ -1,0 +1,261 @@
+/// The compile-time halves of `@derive(normie.Model)` and `@derive(normie.Shape)`.
+namespace normie
+
+priv fn refused(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+/// A type as people write it, with the full names of structs: `i64`, `Vec<u8>`, `shop.Sku`.
+priv fn type_text(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    match std.meta.ty_node(s, ty) {
+        .Str => "str"
+        .Bool => "bool"
+        .Scalar { kind } => scalar_text(kind)
+        .Named { def, args } => {
+            let out = std.meta.def_info(s, def).path.clone()
+            if !args.is_empty() { out.push("<${std.text.join([type_text(s, a) for a in args], ", ")}>") }
+            out
+        }
+        _ => "?"
+    }
+}
+
+priv fn scalar_text(kind: std.meta.Scalar) -> str {
+    match kind {
+        .Bool => "bool"
+        .U8 => "u8"
+        .U16 => "u16"
+        .U32 => "u32"
+        .U64 => "u64"
+        .I8 => "i8"
+        .I16 => "i16"
+        .I32 => "i32"
+        .I64 => "i64"
+        .F16 => "f16"
+        .F32 => "f32"
+        .F64 => "f64"
+    }
+}
+
+/// The type in an `Option`, or the type itself.
+priv fn without_option(s: std.meta.Schema, ty: std.meta.Ty) -> (std.meta.Ty, bool) {
+    if std.meta.instance_item(s, ty, "std.Option") is .Some(inner) { (inner, true) } else { (ty, false) }
+}
+
+priv fn check_ident(field: str, name: str) fails { std.meta.Refused } {
+    sql.validate_ident(name) catch { _ => fail refused(field, "\"$name\" can't be the name of a table or column") }
+}
+
+priv fn check_struct(s: std.meta.Schema) fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Struct { .. } = info.shape else { fail refused("", "only a struct can be this") }
+    if s.fields().is_empty() { fail refused("", "it has no fields") }
+}
+
+priv fn call(mut b: std.meta.Builder, callee: std.meta.Def, move type_args: Vec<std.meta.Ty>, move args: Vec<std.meta.Expr>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Call { callee, type_args, has_member: false, member: "", args: [std.meta.read_arg(a) for a in args] })
+}
+
+@budget(max_steps: 8000000)
+pub fn derive_model(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { build_model(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    check_struct(s)?
+    let table = std.meta.attr_str(std.meta.def_attrs(s, s.target), "table", "")?
+    if table.is_empty() { fail refused("", "which table is it? Add @normie.Model(table: \"...\") above the struct") }
+    let key_field = ""
+    for f in s.fields() {
+        if !std.meta.attr_bool(f.attrs, "key")? { continue }
+        if !key_field.is_empty() { fail refused(f.name, "a model has one key, and $key_field is it") }
+        key_field = f.name.clone()
+    }
+    if key_field.is_empty() { key_field = "id" }
+
+    let b = std.meta.builder(s)
+    let new_key = std.meta.declared_use(s, "normie.internal.key")?
+    let new_model = std.meta.declared_use(s, "normie.internal.model")?
+    let new_column = std.meta.declared_use(s, "normie.internal.column")?
+    let foreign = std.meta.declared_use(s, "normie.internal.foreign")?
+    let typed_column = std.meta.declared_use(s, "normie.internal.typed_column")?
+    let column_part = std.meta.declared_use(s, "normie.internal.column_part")?
+    let new_plan = std.meta.declared_use(s, "normie.internal.plan")?
+    let cell = std.meta.declared_use(s, "normie.internal.cell")?
+    let column_def = std.meta.declared_use(s, "normie.Column")?
+    let create_def = std.meta.declared_use(s, "normie.Create")?
+    let create = std.meta.declared_use(s, "normie.Create.of")?
+    let given = std.meta.declared_use(s, "normie.internal.given")?
+    let given_or_default = std.meta.declared_use(s, "normie.internal.given_or_default")?
+    let option_def = std.meta.declared_use(s, "std.Option")?
+
+    let rows = std.meta.param(mut b, 0)
+    let row = std.meta.param(mut b, 1)
+    let handles: Vec<std.meta.StructField> = []
+    let handle_values: Vec<std.meta.FieldInit> = []
+    let columns: Vec<std.meta.Expr> = []
+    let parts: Vec<std.meta.Expr> = []
+    let cells: Vec<std.meta.FieldInit> = []
+    let new_fields: Vec<std.meta.StructField> = []
+    let new_values: Vec<std.meta.Expr> = []
+    let new_def = std.meta.declared_use(s, "normie.New")?
+    let key: Option<std.meta.Expr> = .None
+    let used: Set<str> = Set.new()
+    check_ident("", table)?
+    for f in s.fields() {
+        let at = columns.len()
+        let (inner, optional) = without_option(s, f.ty)
+        let kind = type_text(s, inner)
+        if std.meta.instance_item(s, inner, "std.Vec") is .Some(_) && kind != "std.Vec<u8>" { fail refused(f.name, "a model's field is one column. Lists of related rows go in a shape") }
+        let column = std.meta.attr_str(f.attrs, "column", f.name)?
+        let name = std.meta.attr_str(f.attrs, "name", "")?
+        let back = std.meta.attr_str(f.attrs, "back", "")?
+        check_ident(f.name, column)?
+        if !used.insert("column $column") { fail refused(f.name, "another field is the column $column already") }
+        let is_key = f.name == key_field
+        if is_key {
+            if optional { fail refused(f.name, "a key can't be an Option") }
+            key = .Some(quote { $new_key($table, $column, $kind) })
+        }
+        let unique = is_key || std.meta.attr_bool(f.attrs, "unique")?
+        let made: std.meta.Expr = quote { $new_column($(f.name), $column, $kind, $optional, $unique) }
+        let references = std.meta.attr_str(f.attrs, "references", "")?
+        if !references.is_empty() {
+            let dot = references.find(".") catch { std.NotFound {} => fail refused(f.name, "references is a table and its column, like \"users.id\"") }
+            let (there, there_column) = (references[0..dot].clone(), references[dot + 1..references.len()].clone())
+            if name.is_empty() { name = if f.name.ends_with("_id") { f.name[0..f.name.len() - 3].clone() } else { f.name.clone() } }
+            if !used.insert("name $name") { fail refused(f.name, "another foreign key is called $name already: give this one a name") }
+            if !back.is_empty() && !used.insert("back $there $back") { fail refused(f.name, "$there already has $back from another foreign key: give this one its own back") }
+            made = quote { $foreign($made, $there, $there_column, $name, $back) }
+        } else if !name.is_empty() || !back.is_empty() {
+            fail refused(f.name, "name and back are for foreign keys: add references")
+        }
+        columns.push(made)
+
+        let by_database = !std.meta.attr_str(f.attrs, "default", "")?.is_empty()
+        let own_key = std.meta.attr_bool(f.attrs, "given")?
+        if own_key && !is_key { fail refused(f.name, "given is for the key") }
+        if is_key && !own_key && references.is_empty() && is_whole(s, inner) { by_database = true }
+        let plain = plain_default(f)?
+        if by_database && plain.is_some() { fail refused(f.name, "it has two defaults: keep one") }
+        // What `create` may leave out has a default in `New`.
+        let new_type = if by_database { std.meta.push_ty(mut b, .Named { def: option_def, args: [inner] }) } else { f.ty }
+        let new_default: Option<std.meta.Expr> = if plain is .Some(lit) {
+            Option.Some(std.meta.push_expr(mut b, .Lit { lit: lit.clone() }))
+        } else if by_database || optional { Option.Some(std.meta.enum_unit(mut b, option_def, "None")) } else { .None }
+        new_fields.push(std.meta.StructField { name: f.name.clone(), ty: new_type, default: new_default })
+        let value = std.meta.push_expr(mut b, .Field { field: f.name.clone(), base: std.meta.param(mut b, 0) })
+        new_values.push(if by_database { quote { $given_or_default::<$inner>($column, $value) } } else { quote { $given::<$(f.ty)>($column, $value) } })
+        handles.push(std.meta.StructField { name: f.name.clone(), ty: std.meta.push_ty(mut b, .Named { def: column_def, args: [inner] }) })
+        handle_values.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $typed_column::<$inner>($table, $column) } })
+        parts.push(quote { $column_part($(f.name), $(f.name), $kind, $optional) })
+        cells.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $cell::<$(f.ty)>($rows, $row, $at)? } })
+    }
+    let .Some(key) = key else { fail refused("", "it has no key: call a field id, or mark one with @normie.Model(key: true)") }
+
+    let target = s.target
+    let short = std.meta.def_info(s, target).name.clone()
+    let self_type = std.meta.push_ty(mut b, .Named { def: target, args: [] })
+    let model_type = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "normie.ModelInfo")?, args: [] })
+    let handles_type = std.meta.push_ty(mut b, .Emitted { item: 0 })
+    let handles_def = std.meta.emitted_def(0)
+    let plan_type = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "normie.Plan")?, args: [] })
+    let model: std.meta.Expr = quote { $new_model($key, [..$columns]) }
+    let new_row_type = std.meta.push_ty(mut b, .Emitted { item: 1 })
+    let create_type = std.meta.push_ty(mut b, .Named { def: create_def, args: [self_type] })
+    std.meta.items(b, [
+        .Struct { name: "$short.Cols", fields: handles },
+        .Struct { name: "$short.New", fields: new_fields },
+        .Const { name: "${short}NormiePlan", ty: plan_type, value: quote { $new_plan($model, [..$parts]) } },
+        .Fn { name: "$short.c", params: [], return_type: handles_type, r#needs: [], overflow: .Default, body: quote { $handles_def { ..$handle_values } } },
+        .Fn { name: "$short.model", params: [], return_type: model_type, r#needs: [], overflow: .Default, body: model },
+        .Impl { trait_def: s.trait_def, self_type, fns: [std.meta.ImplFn { name: "model", overflow: .Default, body: model }] },
+        .Impl { trait_def: std.meta.declared_use(s, "normie.Shape")?, self_type, fns: [
+            std.meta.ImplFn { name: "of", overflow: .Default, body: model },
+            std.meta.ImplFn { name: "plan", overflow: .Default, body: std.meta.push_expr(mut b, .Def { target: std.meta.emitted_def(2), type_args: [] }) },
+            std.meta.ImplFn { name: "read", overflow: .Default, body: quote { $target { ..$cells } } },
+        ] },
+        .Impl { trait_def: new_def, self_type: new_row_type, fns: [
+            std.meta.ImplFn { name: "table", overflow: .Default, body: quote { $table.clone() } },
+            std.meta.ImplFn { name: "values", overflow: .Default, body: quote { [..$new_values] } },
+        ] },
+        .Fn {
+            name: "$short.create",
+            params: [std.meta.ParamSig { name: "new", ty: new_row_type, convention: .Read, attrs: [], refined: .None }],
+            return_type: create_type,
+            r#needs: [],
+            overflow: .Default,
+            body: quote { $create::<$self_type, $new_row_type>($rows) },
+        },
+    ])
+}
+
+/// Whether it's a number without a fraction, which a database can pick for a key.
+priv fn is_whole(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    let .Scalar { kind } = std.meta.ty_node(s, ty) else { return false }
+    !(kind is .Bool | .F16 | .F32 | .F64)
+}
+
+/// The value after `=` in a model's field.
+priv fn plain_default(f: std.meta.Field) -> Option<std.meta.Literal> fails { std.meta.Refused } {
+    match f.default {
+        .Required => .None
+        .Literal { value } => .Some(value.clone())
+        .Computed => fail refused(f.name, "only a number, text, true or false can be a default here. An Option is None by itself, and the database can work out others: @normie.Model(default: \"...\")")
+    }
+}
+
+@budget(max_steps: 8000000)
+pub fn derive_shape(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { build_shape(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn build_shape(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    check_struct(s)?
+    let .Some(model) = std.meta.attr_fn(std.meta.def_attrs(s, s.target), "of")? else { fail refused("", "which model is it a shape of? Add @normie.Shape(of: User.model) above the struct") }
+    let b = std.meta.builder(s)
+    let column_part = std.meta.declared_use(s, "normie.internal.column_part")?
+    let link_part = std.meta.declared_use(s, "normie.internal.link_part")?
+    let new_plan = std.meta.declared_use(s, "normie.internal.plan")?
+    let cell = std.meta.declared_use(s, "normie.internal.cell")?
+    let reach_def = std.meta.declared_use(s, "normie.Reach")?
+    let rows = std.meta.param(mut b, 0)
+    let row = std.meta.param(mut b, 1)
+    let parts: Vec<std.meta.Expr> = []
+    let values: Vec<std.meta.FieldInit> = []
+    let next_cell: u64 = 0
+    let next_kid: u64 = 0
+    for f in s.fields() {
+        let from = std.meta.attr_str(f.attrs, "from", f.name)?
+        let (inner, optional) = without_option(s, f.ty)
+        let kind = type_text(s, inner)
+        let (shape, reach, reader) = if std.meta.instance_item(s, inner, "std.Vec") is .Some(item) && kind != "std.Vec<u8>" {
+            if optional { fail refused(f.name, "a Vec can already be empty, so it needs no Option") }
+            (item, "Many", "normie.internal.many")
+        } else if optional { (inner, "Maybe", "normie.internal.maybe") } else { (inner, "One", "normie.internal.one") }
+        if reach == "Many" || std.meta.has_impl(s, shape) {
+            if std.meta.is_self(s, shape) { fail refused(f.name, "a shape can't contain itself: say how deep to go with a shape for each level") }
+            let reads = std.meta.declared_use(s, reader)?
+            let reach_value = std.meta.enum_unit(mut b, reach_def, reach)
+            parts.push(quote { $link_part::<$shape>($(f.name), $from, $reach_value) })
+            values.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $reads::<$shape>($rows, $row, $next_kid)? } })
+            next_kid += 1
+        } else {
+            parts.push(quote { $column_part($(f.name), $from, $kind, $optional) })
+            values.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $cell::<$(f.ty)>($rows, $row, $next_cell)? } })
+            next_cell += 1
+        }
+    }
+    let target = s.target
+    let short = std.meta.def_info(s, target).name.clone()
+    let self_type = std.meta.push_ty(mut b, .Named { def: target, args: [] })
+    let plan_type = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "normie.Plan")?, args: [] })
+    let plan: std.meta.Expr = quote { $new_plan($model(), [..$parts]) }
+    std.meta.items(b, [
+        // A constant, so that it is worked out, and checked, while compiling.
+        .Const { name: "${short}NormiePlan", ty: plan_type, value: plan },
+        .Impl { trait_def: s.trait_def, self_type, fns: [
+            std.meta.ImplFn { name: "of", overflow: .Default, body: quote { $model() } },
+            std.meta.ImplFn { name: "plan", overflow: .Default, body: std.meta.push_expr(mut b, .Def { target: std.meta.emitted_def(0), type_args: [] }) },
+            std.meta.ImplFn { name: "read", overflow: .Default, body: quote { $target { ..$values } } },
+        ] },
+    ])
+}

@@ -1,0 +1,45 @@
+namespace normie
+
+@derive(normie.Shape, Eq, Show)
+@normie.Shape(of: Comment.model)
+struct Reply { body: str }
+
+@derive(normie.Shape, Eq, Show)
+@normie.Shape(of: User.model)
+struct Name { name: str }
+
+@derive(normie.Shape, Eq, Show)
+@normie.Shape(of: Post.model)
+struct Article {
+    title: str
+    author: Name
+    editor: Option<Name>
+    comments: Vec<Reply>
+}
+
+@derive(normie.Shape, Eq, Show)
+@normie.Shape(of: User.model)
+struct Author {
+    name: str
+    bio: Option<str>
+    posts: Vec<Article>
+}
+
+fn name(text: str) -> Name { Name { name: text.clone() } }
+
+test "a shape brings its relations, three levels deep" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        open_blog()?
+        // Users, posts, authors, editors and comments.
+        provide { sql.QueryBudget(5) } {
+            assert find<Author>().all()? == [
+                Author { name: "ada", bio: .Some("hi"), posts: [
+                    Article { title: "one", author: name("ada"), editor: .None, comments: [] },
+                    Article { title: "two", author: name("ada"), editor: .Some(name("bob")), comments: [Reply { body: "nice" }, Reply { body: "thanks" }, Reply { body: "agreed" }] },
+                ] },
+                Author { name: "bob", bio: .None, posts: [Article { title: "three", author: name("bob"), editor: .Some(name("ada")), comments: [Reply { body: "hm" }] }] },
+                Author { name: "eve", bio: .Some("100% real"), posts: [] },
+            ]
+        }
+    }
+}

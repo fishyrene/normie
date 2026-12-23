@@ -1,0 +1,72 @@
+/// Keys that aren't numbers.
+namespace normie
+
+/// A type of the app's own, stored as text.
+@derive(Eq, Show)
+struct Sku { code: str }
+impl sql.FromVal for Sku { fn from_val(v: sql.Val) -> Sku fails { sql.Error } { Sku { code: sql.FromVal.from_val(v)? } } }
+impl sql.ToVal for Sku { fn to_val(x: Sku) -> sql.Val fails { sql.Error } { sql.ToVal.to_val("${x.code}")? } }
+
+@derive(normie.Model, Eq, Show)
+@normie.Model(table: "items")
+struct Item {
+    @normie.Model(key: true) sku: Sku
+    label: Option<Vec<u8>>
+}
+@derive(normie.Model, Eq, Show)
+@normie.Model(table: "orders")
+struct Order {
+    id: i64
+    @normie.Model(references: "items.sku", name: "item", back: "orders") item_sku: Sku
+    paid: bool
+}
+
+@derive(normie.Shape, Eq, Show)
+@normie.Shape(of: Item.model)
+struct Stock { sku: Sku, orders: Vec<Order> }
+@derive(normie.Shape, Eq, Show)
+@normie.Shape(of: Order.model)
+struct Receipt { item: Item, paid: bool }
+
+fn sku(code: str) -> Sku { Sku { code: code.clone() } }
+
+test "keys of the app's own types" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE items(sku TEXT PRIMARY KEY, label BLOB); CREATE TABLE orders(id INTEGER PRIMARY KEY, item_sku TEXT NOT NULL, paid INTEGER NOT NULL); INSERT INTO items VALUES ('b-1', x'00ff'), ('a-1', NULL); INSERT INTO orders VALUES (1, 'b-1', 1), (2, 'a-1', 0), (3, 'b-1', 0)")?
+        assert find<Stock>().all()? == [
+            Stock { sku: sku("a-1"), orders: [Order { id: 2, item_sku: sku("a-1"), paid: false }] },
+            Stock { sku: sku("b-1"), orders: [Order { id: 1, item_sku: sku("b-1"), paid: true }, Order { id: 3, item_sku: sku("b-1"), paid: false }] },
+        ]
+        assert get<Receipt, i64>(1)? == .Some(Receipt { item: Item { sku: sku("b-1"), label: .Some([0, 255]) }, paid: true })
+        assert get<Item, Sku>(sku("a-1"))?.is_some()
+        assert find<Order>().filter(Order.c().item_sku.eq(sku("b-1"))).count()? == 2
+    }
+}
+
+test "a foreign key that points at nothing is an error, unless the shape allows it" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE items(sku TEXT PRIMARY KEY, label BLOB); CREATE TABLE orders(id INTEGER PRIMARY KEY, item_sku TEXT NOT NULL, paid INTEGER NOT NULL); INSERT INTO orders VALUES (1, 'gone', 1)")?
+        assert (try find<Receipt>().all()) is .Err(.Decode)
+        assert find<Lenient>().all()? == [Lenient { item: .None }]
+    }
+}
+@derive(normie.Shape, Eq, Show)
+@normie.Shape(of: Order.model)
+struct Lenient { item: Option<Item> }
+
+test "two sides of a relation may store the same key differently" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        // An old database that keeps numbers as text on one side.
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, bio TEXT); CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id VARCHAR(255), editor_id INTEGER, title TEXT, viewCount INTEGER); INSERT INTO users VALUES (1, 'ada', NULL); INSERT INTO posts VALUES (1, '1', NULL, 'one', 0)")?
+        assert find<Titles>().one()?.posts == [Title { title: "one" }]
+        assert find<Signed>().one()?.author == name("ada")
+    }
+}
+
+test "the database decides which keys are equal" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE items(sku TEXT PRIMARY KEY COLLATE NOCASE, label BLOB); CREATE TABLE orders(id INTEGER PRIMARY KEY, item_sku TEXT NOT NULL COLLATE NOCASE, paid INTEGER NOT NULL); INSERT INTO items VALUES ('Tea', NULL); INSERT INTO orders VALUES (1, 'tea', 1), (2, 'TEA', 0)")?
+        assert [r.item.sku.code.clone() for r in find<Receipt>().all()?] == ["Tea", "Tea"]
+        assert [o.id for o in find<Stock>().one()?.orders] == [1, 2]
+    }
+}

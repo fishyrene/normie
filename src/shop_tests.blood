@@ -1,0 +1,36 @@
+/// A small shop, for the tests of writing.
+namespace normie
+
+/// What somebody has in one shop. Nobody has two in the same shop.
+@derive(normie.Model, Eq, Show)
+@normie.Model(table: "purses")
+struct Purse {
+    id: i64
+    shop: str
+    user_id: u64
+    coins: i64 = 100
+    @normie.Model(column: "openedOn", default: "'today'") opened_on: str
+    note: Option<str>
+}
+/// Its key comes from elsewhere.
+@derive(normie.Model, Eq, Show)
+@normie.Model(table: "members")
+struct Member {
+    @normie.Model(key: true, given: true) member: i64
+    vip: bool = false
+    motto: str = "it's \"$5\""
+}
+/// Everything in it can be left out.
+@derive(normie.Model, Eq, Show)
+@normie.Model(table: "tickets")
+struct Ticket { id: u32, seat: Option<i64> }
+
+fn open_shop() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE purses(id INTEGER PRIMARY KEY, shop TEXT NOT NULL, user_id INTEGER NOT NULL, coins INTEGER NOT NULL, openedOn TEXT NOT NULL DEFAULT 'today', note TEXT, UNIQUE(shop, user_id)); CREATE TABLE members(member INTEGER PRIMARY KEY, vip INTEGER NOT NULL, motto TEXT NOT NULL); CREATE TABLE tickets(id INTEGER PRIMARY KEY, seat INTEGER UNIQUE)")?
+}
+fn new_purse(shop: str, user_id: u64, coins: i64) -> Purse.New { Purse.New { shop: shop.clone(), user_id, coins } }
+fn purse(shop: str, user_id: u64, coins: i64) -> Create<Purse> { Purse.create(new_purse(shop, user_id, coins)) }
+/// `a1:100 a2:50`
+fn purses() -> str needs { sql.Db } fails { sql.Error } {
+    std.text.join(["${p.shop}${p.user_id}:${p.coins}" for p in find<Purse>().all()?], " ")
+}

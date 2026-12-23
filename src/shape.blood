@@ -1,0 +1,61 @@
+/// Shapes: structs that say what to read.
+namespace normie
+
+/// On a shape's field: `from` is the field or relation of the model, when it has another name.
+pub struct ShapeAttrs { pub from: str = "" }
+
+@deriver(derive_shape,
+    attrs: ShapeAttrs,
+    outputs: ["default", "const {T}NormiePlan"],
+    uses: [ModelInfo, Plan, Loaded, Reach, std.Vec, std.Option, normie.internal.column_part, normie.internal.link_part, normie.internal.plan,
+        normie.internal.cell, normie.internal.many, normie.internal.one, normie.internal.maybe],
+)
+/// Makes a struct something to read:
+///
+/// ```blood
+/// @derive(normie.Shape)
+/// @normie.Shape(of: Post.model)
+/// struct Article { title: str, author: Author, comments: Vec<Reply> }
+/// ```
+///
+/// A field is a column of the model, or a relation when its type is another shape: `S`,
+/// `Option<S>` or `Vec<S>`. One that doesn't fit the model doesn't compile.
+pub trait Shape {
+    fn of() -> ModelInfo
+    fn plan() -> Plan
+    fn read(rows: Loaded, i: u64) -> Self from {} fails { sql.Error }
+}
+
+/// The rows of a plan, and those of its relations.
+pub struct Loaded {
+    pub rows: Vec<sql.Record>,
+    pub kids: Vec<Kid>,
+}
+pub struct Kid {
+    /// Which group each of the parent's rows goes with, if any.
+    pub group_of: Vec<Option<u64>>,
+    /// The rows of each group, in the order of their keys.
+    pub groups: Vec<Vec<u64>>,
+    pub loaded: Loaded,
+}
+
+pub fn normie.internal.cell<T: sql.FromVal>(l: Loaded, i: u64, at: u64) -> T from {} fails { sql.Error } { sql.FromVal.from_val(l.rows[i].vals[at])? }
+pub fn normie.internal.many<S: Shape>(l: Loaded, i: u64, slot: u64) -> Vec<S> from {} fails { sql.Error } {
+    let out: Vec<S> = []
+    let kid = l.kids[slot]
+    if kid.group_of[i] is .Some(group) {
+        for at in kid.groups[group] { out.push(S.read(kid.loaded, at)?) }
+    }
+    out
+}
+pub fn normie.internal.maybe<S: Shape>(l: Loaded, i: u64, slot: u64) -> Option<S> from {} fails { sql.Error } {
+    let kid = l.kids[slot]
+    let .Some(group) = kid.group_of[i] else { return .None }
+    if kid.groups[group].is_empty() { return .None }
+    .Some(S.read(kid.loaded, kid.groups[group][0])?)
+}
+/// A foreign key that points at nothing is `Decode`: the row isn't what the model says.
+pub fn normie.internal.one<S: Shape>(l: Loaded, i: u64, slot: u64) -> S from {} fails { sql.Error } {
+    let .Some(found) = normie.internal.maybe<S>(l, i, slot)? else { fail .Decode }
+    found
+}

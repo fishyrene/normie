@@ -1,0 +1,28 @@
+namespace blog
+
+test "the front page has everything in four queries" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let _ = sql.migrate(MIGRATIONS)?
+        // Posts, authors, comments and the authors of comments.
+        provide { sql.QueryBudget(4) } {
+            let page = front_page()?
+            assert [a.title.clone() for a in page] == ["Engines that count", "Hello, Blood", "A quiet week"]
+            assert page[0].author.name == "Ada" && page[0].comments[1].author.name == "Ada"
+        }
+        assert writers_on("engines")?.len() == 1 && writers_on("cats")?.is_empty()
+    }
+}
+
+test "publish, visit and remove" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let _ = sql.migrate(MIGRATIONS)?
+        let post = publish(2, "New")?
+        assert post.id == 4 && post.views == 0
+        visit(4)?
+        visit(4)?
+        assert normie.get<Post, i64>(4)?.is_some() && remove(4)?.views == 2 && normie.get<Post, i64>(4)?.is_none()
+        // A post with comments, and one that isn't there.
+        assert remove(1)?.title == "Hello, Blood" && normie.find<Comment>().count()? == 2
+        assert (try remove(1)) is .Err(.NotFound)
+    }
+}

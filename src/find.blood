@@ -1,0 +1,166 @@
+/// Running plans.
+namespace normie
+
+/// How many values one query looks up. A relation of more takes more queries. Blood's SQLite reads
+/// queries of up to 32768 tokens, and a value is 6 of them.
+pub const BATCH: u64 = 4000
+
+/// What to read, still to be run.
+pub struct Find<S> {
+    pub filters: Vec<sql.Query>,
+    pub orders: Vec<sql.Query>,
+    pub limit: Option<u64>,
+    pub offset: u64,
+}
+
+/// Starts a query for `S`, a shape or a model:
+///
+/// ```blood
+/// let recent = normie.find<Article>().filter(Post.c().title.contains("Blood")).order(Post.c().id.desc()).limit(10).all()?
+/// ```
+///
+/// It takes one query, and one more for each relation in the shape, however many rows there are
+/// (see `BATCH`). They are separate queries: to keep other writers out in between, run it in a
+/// transaction, inside `provide { sql.InTx(tx.id()) }`.
+pub fn find<S: Shape>() -> Find<S> { Find { filters: [], orders: [], limit: .None, offset: 0 } }
+
+/// The row with this key.
+pub fn get<S: Shape, K: sql.ToVal>(key: K) -> Option<S> needs { sql.Db } fails { sql.Error } {
+    let plan = S.plan()
+    find<S>().filter(sql.eq(sql.ident(plan.key), key)).first()?
+}
+
+/// Only rows that pass `q`, and every other filter given.
+pub fn Find.filter<S>(move f: Find<S>, q: sql.Query) -> Find<S> {
+    f.filters.push(q.clone())
+    f
+}
+/// Sorts by `q`, after the orders already given. Rows that are still equal go by their key, which
+/// is also the order when there is no other.
+pub fn Find.order<S>(move f: Find<S>, q: sql.Query) -> Find<S> {
+    f.orders.push(q.clone())
+    f
+}
+pub fn Find.limit<S>(move f: Find<S>, n: u64) -> Find<S> {
+    f.limit = .Some(n)
+    f
+}
+pub fn Find.offset<S>(move f: Find<S>, n: u64) -> Find<S> {
+    f.offset = n
+    f
+}
+
+pub fn Find.all<S: Shape>(f: Find<S>) -> Vec<S> needs { sql.Db } fails { sql.Error } {
+    let plan = S.plan()
+    let rows = root_rows(plan, f, f.limit)?
+    read_all<S>(plan, move rows)?
+}
+/// The first row, if there is one.
+pub fn Find.first<S: Shape>(f: Find<S>) -> Option<S> needs { sql.Db } fails { sql.Error } {
+    let plan = S.plan()
+    let rows = root_rows(plan, f, .Some(std.num.min(f.limit ?? 1, 1)))?
+    let found = read_all<S>(plan, move rows)?
+    (try found.pop()).ok()
+}
+/// The only row. Fails `NotFound` when there is none, and `Decode` when there are more, like
+/// `sql.query_one`.
+pub fn Find.one<S: Shape>(f: Find<S>) -> S needs { sql.Db } fails { sql.Error } {
+    let plan = S.plan()
+    let rows = root_rows(plan, f, .Some(std.num.min(f.limit ?? 2, 2)))?
+    if rows.len() > 1 { fail .Decode }
+    let found = read_all<S>(plan, move rows)?
+    found.pop() catch { std.NotFound {} => fail .NotFound }
+}
+/// How many rows pass the filters, whatever the limit and offset: the total, next to one page.
+pub fn Find.count<S: Shape>(f: Find<S>) -> u64 needs { sql.Db } fails { sql.Error } {
+    let n = sql"SELECT COUNT(*) FROM ${sql.ident(S.plan().table)} ${sql.where_all(f.filters)}".scalar<i64>()?
+    n.to_u64()
+}
+
+/// The kind matters: a database file may have connections that only read, which take the `.Query`s.
+priv fn run_query(kind: sql.BatchKind, q: sql.Query) -> Vec<sql.Record> needs { sql.Db } fails { sql.Error } {
+    let (text, values) = q.build(sql.Db.dialect())?
+    let .Rows { rows } = sql.Db.run(.Auto, kind, text, values, 0)? else { fail .Internal }
+    move rows.items
+}
+
+priv fn select(plan: Plan, columns: Vec<str>) -> sql.Query {
+    let names: Vec<sql.Query> = [sql.ident(c) for c in columns]
+    sql"SELECT ${sql.join_queries(names, ", ")} FROM ${sql.ident(plan.table)}"
+}
+
+priv fn root_rows<S>(plan: Plan, f: Find<S>, limit: Option<u64>) -> Vec<sql.Record> needs { sql.Db } fails { sql.Error } {
+    let orders = f.orders.clone()
+    orders.push(sql.ident(plan.key))
+    let page = if limit is .Some(n) {
+        sql"LIMIT ${to_i64(n)} OFFSET ${to_i64(f.offset)}"
+    } else if f.offset > 0 {
+        // SQLite has no OFFSET without a LIMIT.
+        sql"LIMIT ${std.i64.MAX} OFFSET ${to_i64(f.offset)}"
+    } else { sql.frag("") }
+    run_query(.Query, sql"${select(plan, plan.columns)} ${sql.where_all(f.filters)} ${sql.order_by(orders)} $page")?
+}
+priv fn to_i64(n: u64) -> i64 { if n > std.i64.MAX.to_u64() { std.i64.MAX } else { n.to_i64() } }
+
+priv fn read_all<S: Shape>(plan: Plan, move rows: Vec<sql.Record>) -> Vec<S> needs { sql.Db } fails { sql.Error } {
+    let loaded = load_kids(plan, move rows)?
+    let out: Vec<S> = Vec.with_capacity(loaded.rows.len())
+    for i in 0..loaded.rows.len() { out.push(S.read(loaded, i)?) }
+    out
+}
+
+/// Adds the rows of every relation in `plan`.
+priv fn load_kids(plan: Plan, move rows: Vec<sql.Record>) -> Loaded needs { sql.Db } fails { sql.Error } {
+    let kids: Vec<Kid> = []
+    for branch in plan.branches { kids.push(load_kid(branch, rows)?) }
+    Loaded { rows, kids }
+}
+
+priv fn load_kid(branch: Branch, parents: Vec<sql.Record>) -> Kid needs { sql.Db } fails { sql.Error } {
+    let (wanted, group_of) = distinct_values(parents, branch.from)
+    let groups: Vec<Vec<u64>> = [[] for _ in 0..wanted.len()]
+    let rows: Vec<sql.Record> = []
+    let start: u64 = 0
+    while start < wanted.len() {
+        let end = std.num.min(start + BATCH, wanted.len())
+        for row in move run_query(.Query, matching(branch, wanted, start, end))? {
+            // The group goes last, after what the shape reads.
+            let .Int(group) = row.vals[row.vals.len() - 1] else { fail .Internal }
+            groups[group.to_u64()].push(rows.len())
+            rows.push(move row)
+        }
+        start = end
+    }
+    Kid { group_of, groups, loaded: load_kids(branch.plan, move rows)? }
+}
+
+/// The rows of a relation for `wanted[start..end]`, each with the place of its value in `wanted`.
+///
+/// The database says which value a row goes with, as only it knows what equals what in that column:
+/// the text `5` and the number, or `Ada` and `ADA`. It's a join because `IN (...)` compares every row
+/// of the table with every value in Blood's SQLite, even when there is an index.
+priv fn matching(branch: Branch, wanted: Vec<sql.Val>, start: u64, end: u64) -> sql.Query {
+    let table = branch.plan.table
+    let columns: Vec<sql.Query> = [sql"${normie.internal.typed_column<()>(table, c)}" for c in branch.plan.columns]
+    let values: Vec<sql.Query> = [sql"(${i.to_i64()}, ${wanted[i]})" for i in start..end]
+    let to = normie.internal.typed_column<()>(table, branch.to)
+    let key = normie.internal.typed_column<()>(table, branch.plan.key)
+    sql"WITH normie_wanted(place, val) AS (VALUES ${sql.join_queries(values, ", ")}) SELECT ${sql.join_queries(columns, ", ")}, normie_wanted.place FROM normie_wanted JOIN ${sql.ident(table)} ON $to = normie_wanted.val ORDER BY $key"
+}
+
+/// The values of one column, once each and without `NULL`, and which of them each row has.
+priv fn distinct_values(rows: Vec<sql.Record>, at: u64) -> (Vec<sql.Val>, Vec<Option<u64>>) {
+    let all: Vec<(str, u64)> = []
+    let group_of: Vec<Option<u64>> = []
+    for i in 0..rows.len() {
+        group_of.push(.None)
+        if rows[i].vals[at] != .Null { all.push(("${rows[i].vals[at]}", i)) }
+    }
+    all.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+    let out: Vec<sql.Val> = []
+    for i in 0..all.len() {
+        if i == 0 || all[i].0 != all[i - 1].0 { out.push(rows[all[i].1].vals[at].clone()) }
+        group_of[all[i].1] = .Some(out.len() - 1)
+    }
+    (out, group_of)
+}

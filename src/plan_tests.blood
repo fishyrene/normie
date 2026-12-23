@@ -1,0 +1,39 @@
+/// What a shape that doesn't fit is told. While compiling, the build ends with the same words.
+namespace normie
+
+fn why(model: ModelInfo, move part: Part) -> str {
+    match try make_plan(model, [part]) { .Ok(_) => "it fits", .Err(e) => e.why.clone() }
+}
+fn column(field: str, kind: str, optional: bool) -> Part { normie.internal.column_part(field, field, kind, optional) }
+
+test "columns that don't fit" {
+    let user = User.model()
+    assert why(user, column("name", "str", false)) == "it fits"
+    assert why(user, column("nme", "str", false)) == "nme: users has no nme"
+    assert why(user, column("bio", "str", false)) == "bio: users.bio is Option<str>, not str"
+    assert why(user, column("id", "u64", false)) == "id: users.id is i64, not u64"
+}
+
+test "relations that don't fit" {
+    let (user, post) = (User.model(), Post.model())
+    assert why(post, normie.internal.link_part<Name>("author", "author", .One)) == "it fits"
+    assert why(post, normie.internal.link_part<Name>("author", "author", .Many)) == "author: there is only one, so it can't be a Vec"
+    assert why(post, normie.internal.link_part<Name>("editor", "editor", .One)) == "editor: posts.editor_id can be empty, so this has to be an Option"
+    assert why(post, normie.internal.link_part<Reply>("author", "author", .One)) == "author: posts.user_id points at users, and this is a shape of comments"
+    assert why(user, normie.internal.link_part<Settings>("settings", "settings", .Maybe)) == "it fits"
+    assert why(user, normie.internal.link_part<Settings>("settings", "settings", .One)) == "settings: there may be none, so this has to be an Option or a Vec"
+    assert why(user, normie.internal.link_part<Article>("posts", "posts", .Maybe)) == "posts: there may be many, as posts.user_id isn't unique"
+    assert why(user, normie.internal.link_part<Reply>("notes", "comments", .Many)) == "notes: users and comments have no relation called comments"
+}
+
+test "a foreign key that isn't like the key it means" {
+    let users = User.model()
+    let strange = ModelInfo { key: KeyInfo { table: "users", column: "id", kind: "str" }, ..users }
+    assert why(strange, normie.internal.link_part<Article>("posts", "posts", .Many)) == "posts: posts.user_id is i64 and points at users.id, but the key there is id: str"
+}
+
+test "a plan asks for what it needs once" {
+    // The key is there for the posts, after what the shape reads itself.
+    assert Author.plan().columns == ["name", "bio", "id"] && Author.plan().branches[0].from == 2
+    assert Stock.plan().columns == ["sku"] && Stock.plan().branches[0].from == 0
+}

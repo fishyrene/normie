@@ -1,0 +1,131 @@
+/// Plans: what a shape needs from the database, worked out while compiling.
+namespace normie
+
+/// One field of a shape.
+pub struct Part {
+    pub field: str,
+    /// What the model calls it.
+    pub from: str,
+    /// Its type, without the `Option`. Empty for a relation.
+    pub kind: str,
+    pub optional: bool,
+    pub link: Option<Link>,
+}
+
+/// The shape on the other side of a relation.
+pub struct Link {
+    pub reach: Reach,
+    pub model: ModelInfo,
+    pub plan: Plan,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Reach {
+    /// `Vec<S>`
+    Many,
+    /// `S`
+    One,
+    /// `Option<S>`
+    Maybe,
+}
+
+/// One query, and those that follow from its rows.
+@derive(Eq, Show)
+pub struct Plan {
+    pub table: str,
+    pub key: str,
+    pub columns: Vec<str>,
+    pub branches: Vec<Branch>,
+}
+
+@derive(Eq, Show)
+pub struct Branch {
+    pub field: str,
+    /// Which of the parent's columns to look up...
+    pub from: u64,
+    /// ...and in which column of this plan's table.
+    pub to: str,
+    pub plan: Plan,
+}
+
+/// Why a shape doesn't fit its model.
+@derive(Eq, Show)
+pub struct Mismatch { pub why: str }
+
+pub fn normie.internal.column_part(field: str, from: str, kind: str, optional: bool) -> Part {
+    Part { field: field.clone(), from: from.clone(), kind: kind.clone(), optional, link: .None }
+}
+pub fn normie.internal.link_part<S: Shape>(field: str, from: str, reach: Reach) -> Part {
+    Part { field: field.clone(), from: from.clone(), kind: "", optional: reach == .Maybe, link: .Some(Link { reach, model: S.of(), plan: S.plan() }) }
+}
+
+/// The plan of a shape. It runs while compiling, where a shape that doesn't fit its model ends the
+/// build. The assertion is the one tests use, as the compiler prints what that one says.
+pub fn normie.internal.plan(model: ModelInfo, parts: Vec<Part>) -> Plan {
+    make_plan(model, parts) catch { Mismatch { why } => {
+        provide { std.r#test.RecordAsserts } { std.r#test.fail_msg(why) }
+        Plan { table: "", key: "", columns: [], branches: [] }
+    } }
+}
+
+pub fn make_plan(model: ModelInfo, parts: Vec<Part>) -> Plan fails { Mismatch } {
+    let plan = Plan { table: model.table.clone(), key: model.key.column.clone(), columns: [], branches: [] }
+    // The rows are read by position, so the fields come first and in their order.
+    for part in parts {
+        if part.link is .None { plan.columns.push(column_of(model, part)?) }
+    }
+    for part in parts {
+        if part.link is .Some(link) {
+            let (from, to) = join_of(model, part, link)?
+            plan.branches.push(Branch { field: part.field.clone(), from: place_of(mut plan.columns, from), to, plan: link.plan.clone() })
+        }
+    }
+    plan
+}
+
+priv fn column_of(model: ModelInfo, part: Part) -> str fails { Mismatch } {
+    let .Some(c) = model.find(part.from) else { fail Mismatch { why: "${part.field}: ${model.table} has no ${part.from}" } }
+    if c.kind != part.kind || c.optional != part.optional {
+        fail Mismatch { why: "${part.field}: ${model.table}.${c.field} is ${written(c.kind, c.optional)}, not ${written(part.kind, part.optional)}" }
+    }
+    c.column
+}
+priv fn written(kind: str, optional: bool) -> str { if optional { "Option<$kind>" } else { kind.clone() } }
+
+/// The column here and the column there that a relation matches.
+priv fn join_of(model: ModelInfo, part: Part, link: Link) -> (str, str) fails { Mismatch } {
+    let there = link.model
+    for c in model.columns {
+        if c.name != part.from { continue }
+        let .Some(key) = c.references else { continue }
+        if key.table != there.table { fail Mismatch { why: "${part.field}: ${model.table}.${c.field} points at ${key.table}, and this is a shape of ${there.table}" } }
+        check_key(part, model, c, there.key)?
+        if link.reach == .Many { fail Mismatch { why: "${part.field}: there is only one, so it can't be a Vec" } }
+        if link.reach == .One && c.optional { fail Mismatch { why: "${part.field}: ${model.table}.${c.field} can be empty, so this has to be an Option" } }
+        return (c.column.clone(), key.column.clone())
+    }
+    for c in there.columns {
+        if c.back != part.from { continue }
+        let .Some(key) = c.references else { continue }
+        if key.table != model.table { continue }
+        check_key(part, there, c, model.key)?
+        if link.reach == .One { fail Mismatch { why: "${part.field}: there may be none, so this has to be an Option or a Vec" } }
+        if link.reach == .Maybe && !c.unique { fail Mismatch { why: "${part.field}: there may be many, as ${there.table}.${c.field} isn't unique" } }
+        return (key.column.clone(), c.column.clone())
+    }
+    fail Mismatch { why: "${part.field}: ${model.table} and ${there.table} have no relation called ${part.from}" }
+}
+
+/// `c`, a foreign key of `m`, against the key it means.
+priv fn check_key(part: Part, m: ModelInfo, c: ColumnInfo, key: KeyInfo) fails { Mismatch } {
+    if c.references is .Some(r) && r != key {
+        fail Mismatch { why: "${part.field}: ${m.table}.${c.field} is ${r.kind} and points at ${r.table}.${r.column}, but the key there is ${key.column}: ${key.kind}" }
+    }
+}
+
+/// Where `name` is in `columns`, after adding it if it wasn't there.
+priv fn place_of(mut columns: Vec<str>, name: str) -> u64 {
+    for i in 0..columns.len() { if columns[i] == name { return i } }
+    columns.push(name.clone())
+    columns.len() - 1
+}

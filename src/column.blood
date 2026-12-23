@@ -1,0 +1,68 @@
+/// Columns, and the filters and orders made from them.
+namespace normie
+
+/// A column of a model that holds a `T`: `Post.c().title` is a `Column<str>`, and so is the
+/// column of an `Option<str>`. It also goes in `sql"..."`, as `"posts"."title"`.
+///
+/// Filters and orders are `sql.Query` values, so `sql.and_all`, `sql.or_all` and filters written
+/// by hand mix with these.
+pub struct Column<T> {
+    pub table: str,
+    pub name: str,
+}
+
+pub fn normie.internal.typed_column<T>(table: str, name: str) -> Column<T> { Column { table: table.clone(), name: name.clone() } }
+
+impl<T> sql.Column for Column<T> {
+    fn write_col(x: Column<T>, mut b: sql.QueryBuilder) {
+        b.push_ident(x.table)
+        b.lit(".")
+        b.push_ident(x.name)
+    }
+}
+impl<T> sql.Param for Column<T> {
+    fn write_sql(x: Column<T>, mut b: sql.QueryBuilder) { sql.Column.write_col(x, mut b) }
+}
+
+pub fn Column.eq<T: sql.ToVal>(c: Column<T>, x: T) -> sql.Query { sql.eq(c, x) }
+pub fn Column.ne<T: sql.ToVal>(c: Column<T>, x: T) -> sql.Query { sql.ne(c, x) }
+pub fn Column.lt<T: sql.ToVal>(c: Column<T>, x: T) -> sql.Query { sql.lt(c, x) }
+pub fn Column.le<T: sql.ToVal>(c: Column<T>, x: T) -> sql.Query { sql.le(c, x) }
+pub fn Column.gt<T: sql.ToVal>(c: Column<T>, x: T) -> sql.Query { sql.gt(c, x) }
+pub fn Column.ge<T: sql.ToVal>(c: Column<T>, x: T) -> sql.Query { sql.ge(c, x) }
+/// Any of `xs`. Nothing is one of an empty list.
+pub fn Column.one_of<T: sql.ToVal>(c: Column<T>, xs: [T]) -> sql.Query { sql.in_list(c, xs) }
+pub fn Column.is_null<T>(c: Column<T>) -> sql.Query { sql.is_null(c) }
+pub fn Column.is_not_null<T>(c: Column<T>) -> sql.Query { sql.is_not_null(c) }
+
+/// `%` in the pattern is any text and `_` any character. SQLite ignores the case of English
+/// letters here, PostgreSQL doesn't.
+pub fn Column.like(c: Column<str>, pattern: str) -> sql.Query { sql.like(c, pattern) }
+/// Like `like`, for text to look for as it is, even with a `%` in it.
+pub fn Column.contains(c: Column<str>, text: str) -> sql.Query { literal_like(c, "%", text, "%") }
+pub fn Column.starts_with(c: Column<str>, text: str) -> sql.Query { literal_like(c, "", text, "%") }
+
+priv fn literal_like(c: Column<str>, before: str, text: str, after: str) -> sql.Query {
+    let safe = text.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    sql"$c LIKE ${"$before$safe$after"} ESCAPE '!'"
+}
+
+pub fn Column.asc<T>(c: Column<T>) -> sql.Query { sql.asc(c) }
+pub fn Column.desc<T>(c: Column<T>) -> sql.Query { sql.desc(c) }
+
+/// Rows with a row on the other side of a relation that passes `filter`. People who wrote about
+/// Blood, and posts by Ada:
+///
+/// ```blood
+/// User.c().id.linked(Post.c().user_id, Post.c().title.contains("Blood"))
+/// Post.c().user_id.linked(User.c().id, User.c().name.eq("Ada"))
+/// ```
+pub fn Column.linked<T>(c: Column<T>, other: Column<T>, filter: sql.Query) -> sql.Query {
+    sql"$c IN (SELECT $other FROM ${sql.ident(other.table)} ${sql.where_all([sql.is_not_null(other), filter.clone()])})"
+}
+/// Rows with no such row on the other side.
+pub fn Column.unlinked<T>(c: Column<T>, other: Column<T>, filter: sql.Query) -> sql.Query {
+    sql"($c IS NULL OR $c NOT IN (SELECT $other FROM ${sql.ident(other.table)} ${sql.where_all([sql.is_not_null(other), filter.clone()])}))"
+}
+/// The filter that everything passes: `linked(other, normie.any())`, `normie.delete<Post>(normie.any())`.
+pub fn any() -> sql.Query { sql.frag("1 = 1") }

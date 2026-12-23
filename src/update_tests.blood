@@ -1,0 +1,135 @@
+namespace normie
+
+/// `a1:100 a2:50 b1:10`
+fn fill_shop() needs { sql.Db } fails { sql.Error } {
+    open_shop()?
+    let _ = create_many([new_purse("a", 1, 100), new_purse("a", 2, 50), new_purse("b", 1, 10)])?
+}
+
+test "change rows" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        fill_shop()?
+        let c = Purse.c()
+        assert update<Purse>(c.shop.eq("a")).set(c.coins.to(1)).set(c.note.to("x")).run()? == 2
+        assert purses()? == "a1:1 a2:1 b1:10" && find<Purse>().filter(c.note.eq("x")).count()? == 2
+        assert update<Purse>(c.shop.eq("nowhere")).set(c.coins.to(1)).run()? == 0
+        assert update<Purse>(any()).set(c.coins.add(4)).run()? == 3 && purses()? == "a1:5 a2:5 b1:14"
+        assert update<Purse>(c.user_id.eq(1)).filter(c.shop.eq("b")).set(c.coins.sub(20)).run()? == 1 && purses()? == "a1:5 a2:5 b1:-6"
+        // Text is only text, and SQL is only SQL when it says so.
+        assert update<Purse>(c.id.eq(1)).set(c.note.to("shop || 'x'")).one()?.note == .Some("shop || 'x'")
+        assert update<Purse>(c.id.eq(1)).set(c.note.to_sql(sql"${c.shop} || ${"!"}")).one()?.note == .Some("a!")
+        assert update<Purse>(c.id.eq(1)).set(c.note.to_null()).one()?.note == .None
+        assert update<Purse>(c.id.eq(1)).set(c.note.to_option(.Some("y"))).one()?.note == .Some("y")
+        assert update<Purse>(c.id.eq(1)).set(c.note.to_option(.None)).one()?.note == .None
+        // Each side sees the row as it was.
+        let swapped = update<Purse>(c.id.eq(3)).set(c.coins.to_sql(sql"${c.user_id}")).set(c.user_id.to_sql(sql"${c.coins} + ${10i64}")).one()?
+        assert swapped.coins == 1 && swapped.user_id == 4
+    }
+}
+
+fn spend(coins: i64) -> Update<Purse> {
+    let c = Purse.c()
+    update<Purse>(c.id.eq(2)).filter(c.coins.ge(coins)).set(c.coins.sub(coins))
+}
+test "spend only what is there" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        fill_shop()?
+        assert spend(30).run()? == 1 && spend(30).run()? == 0
+        assert (try spend(30).one()) is .Err(.NotFound)
+        assert purses()? == "a1:100 a2:20 b1:10"
+    }
+}
+
+test "changed rows, with their relations" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        open_blog()?
+        let p = Post.c()
+        let seen = update<Signed>(p.views.lt(10)).set(p.views.add(1)).all()?
+        assert seen.len() == 2 && [find<Signed>().filter(p.id.eq(1)).one()?.author, find<Signed>().filter(p.id.eq(3)).one()?.author] == [name("ada"), name("bob")]
+        // The relation is the one it has now.
+        assert update<Signed>(p.id.eq(1)).set(p.user_id.to(3)).one()?.author == name("eve")
+        // Filters across relations work here too.
+        assert update<Post>(p.user_id.linked(User.c().id, User.c().name.eq("bob"))).set(p.title.to("bob's")).run()? == 1
+        assert titles(any())? == "one two bob's"
+    }
+}
+
+test "one row, or nothing happens" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        fill_shop()?
+        let c = Purse.c()
+        assert (try update<Purse>(c.shop.eq("a")).set(c.coins.to(0)).one()) is .Err(.Decode)
+        assert (try delete<Purse>(c.shop.eq("a")).one()) is .Err(.Decode)
+        assert (try delete<Purse>(c.shop.eq("z")).one()) is .Err(.NotFound)
+        assert purses()? == "a1:100 a2:50 b1:10"
+        assert delete<Purse>(c.shop.eq("b")).one()?.coins == 10
+        assert purses()? == "a1:100 a2:50"
+    }
+}
+
+test "delete rows" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        fill_shop()?
+        let c = Purse.c()
+        assert delete<Purse>(c.shop.eq("a")).filter(c.coins.lt(60)).run()? == 1 && purses()? == "a1:100 b1:10"
+        assert delete<Purse>(c.id.eq(1)).all()? == [Purse { id: 1, shop: "a", user_id: 1, coins: 100, opened_on: "today", note: .None }]
+        assert delete<Purse>(c.id.eq(1)).all()? == []
+        assert delete<Purse>(any()).run()? == 1 && purses()? == ""
+    }
+}
+
+test "writes that make no sense are refused" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        fill_shop()?
+        let c = Purse.c()
+        assert (try update<Purse>(any()).run()) is .Err(.Usage)
+        assert (try update<Purse>(any()).set(c.coins.to(1)).set(c.coins.to(2)).run()) is .Err(.Usage)
+        assert (try update<Purse>(any()).set(Member.c().vip.to(true)).run()) is .Err(.Usage)
+        // A filter that turned out empty isn't "everything".
+        assert (try update<Purse>(sql.frag("")).set(c.coins.to(1)).run()) is .Err(.Usage)
+        assert (try delete<Purse>(sql.frag("")).run()) is .Err(.Usage)
+        assert (try update<Purse>(any()).set(c.shop.to_null()).run()) is .Err(.Constraint)
+        assert purses()? == "a1:100 a2:50 b1:10"
+    }
+}
+
+/// Moves coins, or leaves both purses alone.
+fn pay(from: i64, to: i64, coins: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let c = Purse.c()
+    sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+        if update<Purse>(c.id.eq(from)).filter(c.coins.ge(coins)).set(c.coins.sub(coins)).run()? == 0 { false } else {
+            // `one` opens a transaction in this one.
+            let _ = update<Purse>(c.id.eq(to)).set(c.coins.add(coins)).one()?
+            true
+        }
+    } }?
+}
+test "writes in a transaction" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        fill_shop()?
+        assert pay(1, 2, 70)? && purses()? == "a1:30 a2:120 b1:10"
+        assert !pay(1, 2, 70)? && purses()? == "a1:30 a2:120 b1:10"
+        // Nobody there to pay: the coins come back.
+        assert (try pay(2, 99, 70)) is .Err(.NotFound)
+        assert purses()? == "a1:30 a2:120 b1:10"
+    }
+}
+
+test "a database file, with connections that only read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("normie")?
+        let file = "${dir.path()}/shop.db"
+        defer { dir.close_quiet() }
+        provide { sql.sqlite.Open(file, readers: 2) } {
+            fill_shop()?
+            let c = Purse.c()
+            assert purse("z", 1, 5).run()?.coins == 5
+            assert purse("z", 1, 5).or_update(c.shop.with(c.user_id), [c.coins.add(1)]).run()?.coins == 6
+            assert purse("z", 1, 5).unless_taken(c.shop.with(c.user_id)).run()? == .None
+            assert update<Purse>(c.shop.eq("z")).set(c.coins.add(1)).all()?.len() == 1
+            assert update<Purse>(c.shop.eq("z")).set(c.coins.add(1)).one()?.coins == 8
+            assert pay(1, 2, 70)? && delete<Purse>(c.shop.eq("b")).one()?.coins == 10
+            assert purses()? == "a1:30 a2:120 z1:8"
+        }
+    }
+}
