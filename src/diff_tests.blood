@@ -40,16 +40,17 @@ test "small changes are made in place" {
     assert sql_of(steps) == """
 -- Deletes every row of b.
 DROP TABLE "b";
+DROP INDEX "a_x_index";
+DROP INDEX "a_y_index";
 CREATE TABLE "c" (
     "id" INTEGER PRIMARY KEY
 );
-DROP INDEX "a_x_index";
-DROP INDEX "a_y_index";
 -- Deletes what is in a.y.
 ALTER TABLE "a" DROP COLUMN "y";
 ALTER TABLE "a" ADD COLUMN "z" TEXT;
 ALTER TABLE "a" ADD COLUMN "n" INTEGER NOT NULL DEFAULT 7;
 ALTER TABLE "a" ADD COLUMN "c_id" INTEGER REFERENCES "c"("id");
+-- Fails when rows share the same x. Delete all but one of them first.
 CREATE UNIQUE INDEX "a_x_unique" ON "a"("x");
 """
 }
@@ -82,7 +83,7 @@ test "what SQLite can't change means a new table" {
     let new = schema([table("a", [id(), text("x"), TableColumn { stored: "REAL", ..text("n") }, with_default(text("since"), "(CURRENT_TIMESTAMP)"), text("must"), maybe(text("free"))], [index("a_x_index", "x", false)])])
     let (asked, steps) = plan_with(old, new, ["", "gone", "'none'"])
     assert asked == ["column a.since: gone", "column a.must: gone", "value a.x"]
-    assert steps.len() == 2 && steps[1].what == "~ a.x can't be empty any more\n~ a.n is REAL now, not INTEGER\n+ a.since"
+    assert steps.len() == 2 && steps[1].what == "~ a.x can't be empty any more\n~ a.n is REAL now, not INTEGER\n+ a.since\n+ index a_x_index"
     assert sql_of(steps) == """
 ALTER TABLE "a" RENAME COLUMN "gone" TO "must";
 -- SQLite can't change this in place, so the table is made again and its rows are copied.
@@ -114,5 +115,33 @@ CREATE TABLE "a" (
     "name" TEXT NOT NULL PRIMARY KEY,
     "y" TEXT NOT NULL
 );
+"""
+}
+
+test "tables from somewhere else" {
+    // A name that differs only in upper and lower case, a UNIQUE inside the table, and numbers with a point.
+    let real = TableColumn { stored: "REAL", ..text("coins") }
+    let old = schema([table("Tags", [id(), maybe(text("guildID")), real], [index("sqlite_autoindex_Tags_1", "guildID", true)])])
+    let new = schema([table("tags", [id(), number_column("guild_id"), number_column("coins")], [index("tags_guild_id_unique", "guild_id", true)])])
+    let (asked, steps) = plan_with(old, new, ["Tags", "guildID", DELETE_ROWS])
+    assert asked == ["table tags: Tags", "column tags.guild_id: guildID", "value tags.guild_id"]
+    assert steps[2].what == "~ tags.guild_id is INTEGER now, not TEXT, can't be empty any more\n~ tags.coins is INTEGER now, not REAL\n- index sqlite_autoindex_Tags_1\n+ index tags_guild_id_unique"
+    assert sql_of(steps) == """
+ALTER TABLE "Tags" RENAME TO "normie_old_tags";
+ALTER TABLE "normie_old_tags" RENAME TO "tags";
+ALTER TABLE "tags" RENAME COLUMN "guildID" TO "guild_id";
+-- SQLite can't change this in place, so the table is made again and its rows are copied.
+-- Look at tags.guild_id: it was TEXT, and what doesn't fit in INTEGER is copied as it is.
+-- Deletes the rows where tags.guild_id is empty.
+-- What is after the point in tags.coins goes.
+CREATE TABLE "normie_new_tags" (
+    "id" INTEGER PRIMARY KEY,
+    "guild_id" INTEGER NOT NULL,
+    "coins" INTEGER NOT NULL
+);
+INSERT INTO "normie_new_tags" ("id", "guild_id", "coins") SELECT "id", "guild_id", CASE typeof("coins") WHEN 'real' THEN CAST("coins" AS INTEGER) ELSE "coins" END FROM "tags" WHERE "guild_id" IS NOT NULL;
+DROP TABLE "tags";
+ALTER TABLE "normie_new_tags" RENAME TO "tags";
+CREATE UNIQUE INDEX "tags_guild_id_unique" ON "tags"("guild_id");
 """
 }

@@ -1,0 +1,145 @@
+namespace normie.cli
+
+fn read_from(made: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
+    provide { sql.sqlite.Memory } {
+        try {
+            for one in made.split(";;") { let _ = sql.Db.run(.Auto, .Exec, one, [], 0)? }
+            let found = read_tables()?
+            let out = ""
+            for t in found.tables.tables {
+                out.push("${t.name}\n")
+                for c in t.columns {
+                    out.push("  ${c.name} ${c.stored}${if c.key { " key" } else { "" }}${if c.optional { " optional" } else { "" }}${if c.default.is_empty() { "" } else { " = ${c.default}" }}")
+                    if c.references is .Some(r) { out.push(" -> ${r.table}.${r.column} ${r.on_delete}") }
+                    out.push("\n")
+                }
+                for i in t.indexes { out.push("  ${if i.unique { "unique" } else { "index" }} ${i.name} (${std.text.join(i.columns, ", ")})\n") }
+            }
+            for one in found.unknown { out.push("and $one\n") }
+            // The migration changes nothing here, and makes the same in a new database.
+            let start = normie.Migration { version: 1, name: "start", up: std.text.join(found.made, "\n") }
+            let _ = normie.migrate([start.clone()])?
+            let there = provide { sql.sqlite.Memory } {
+                let _ = normie.migrate([start])?
+                names()?
+            }
+            if there == names()? { out } else { "$there != ${names()?}" }
+        } catch {
+            Halt { why } => "HALT $why"
+            e => "ERROR $e"
+        }
+    }
+}
+
+fn names() -> str needs { sql.Db } fails { sql.Error } {
+    std.text.join([text_at(r, 0) for r in rows_of("SELECT name FROM sqlite_master ORDER BY name")?], " ")
+}
+
+test "it reads the tables that something else made" {
+    provide { std.sys.Host } {
+    assert read_from("""
+CREATE TABLE `Users` (`id` INTEGER PRIMARY KEY AUTOINCREMENT, `userID` VARCHAR(255) NOT NULL UNIQUE, `coins` BIGINT DEFAULT 5, `ratio` DOUBLE PRECISION, `price` DECIMAL(10, 2), `icon` BLOB, `createdAt` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, `vip` TINYINT(1) DEFAULT false, `motto` TEXT DEFAULT 'it''s')
+;;
+create table if not exists posts (author int references "Users" on delete cascade, "a ""b"" c" text not null, foreign key (author) references Users (id))
+;;
+CREATE UNIQUE INDEX one_title ON posts ("a ""b"" c")
+;;
+CREATE INDEX by_author ON posts (author, "a ""b"" c")
+""")? == """
+Users
+  id INTEGER key
+  userID TEXT
+  coins INTEGER optional = 5
+  ratio REAL optional
+  price NUMERIC optional
+  icon BLOB optional
+  createdAt NUMERIC = (CURRENT_TIMESTAMP)
+  vip INTEGER optional = FALSE
+  motto TEXT optional = 'it''s'
+  unique sqlite_autoindex_Users_1 (userID)
+posts
+  author INTEGER optional -> Users.id cascade
+  a "b" c TEXT
+  index by_author (author, a "b" c)
+  unique one_title (a "b" c)
+and AUTOINCREMENT in Users
+
+"""
+    }
+}
+
+test "it reads keys of any kind" {
+    provide { std.sys.Host } {
+    assert read_from("CREATE TABLE a (x TEXT PRIMARY KEY, y TEXT) ;; CREATE TABLE b (x INT, y INT, PRIMARY KEY (y, x)) ;; CREATE TABLE c (n INT PRIMARY KEY)")? == """
+a
+  x TEXT key
+  y TEXT optional
+b
+  x INTEGER optional
+  y INTEGER optional
+  unique sqlite_autoindex_b_1 (y, x)
+c
+  n INT key
+
+"""
+    }
+}
+
+test "it says what it leaves out" {
+    provide { std.sys.Host } {
+    assert read_from("""
+CREATE TABLE a (x TEXT)
+;;
+CREATE VIEW all_a AS SELECT * FROM a
+;;
+CREATE TRIGGER no_a AFTER INSERT ON a BEGIN DELETE FROM a; END
+;;
+CREATE INDEX some_a ON a (x) WHERE x IS NOT NULL
+;;
+CREATE VIRTUAL TABLE notes USING fts5(body)
+;;
+CREATE TABLE b (id INTEGER PRIMARY KEY AUTOINCREMENT, "check" TEXT COLLATE NOCASE DEFAULT 'strict', y ANY CHECK (y <> 'generated')) STRICT
+""")? == """
+a
+  x TEXT optional
+b
+  id INTEGER key
+  check TEXT optional = 'strict'
+  y NUMERIC optional
+and the index some_a
+and the virtual table notes
+and AUTOINCREMENT in b
+and COLLATE in b
+and CHECK in b
+and STRICT in b
+and the view all_a
+and the trigger no_a
+
+"""
+    assert read_from("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")?.starts_with("HALT This database has migrations from sql.migrate")
+    }
+}
+
+test "it writes the start of a database that is there" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer { dir.close_quiet() }
+        let file = dir.join("old.db")?
+        provide { sql.sqlite.Open(file, .{}) } { let _ = sql.Db.run(.Auto, .Exec, "CREATE TABLE t (x TEXT)", [], 0)? }
+        let before = std.sys.Fs.read(file)?
+        let p = Project { root: dir.path(), name: "app", folder: "db" }
+        let first: Option<()> = provide { std.sys.Stdio.Capture } { try adopt(p, file) }
+        assert first.is_some()
+        assert std.sys.Fs.read_text(p.at("0001_start.blood"))?.contains("CREATE TABLE IF NOT EXISTS t (x TEXT);")
+        assert std.sys.Fs.read(file)? == before
+        assert read_folder(p)?.saved.tables.len() == 1
+
+        let again: Option<()> = provide { std.sys.Stdio.Capture } { try adopt(p, file) }
+        assert again.is_none()
+        std.sys.write_text(dir.join("text.db")?, "Not a database, just some text that is longer than a header of one would be, which has 100 bytes.")?
+        for name in ["none.db", "text.db"] {
+            let found: Option<Found> = try look_into(dir.join(name)?)
+            assert found is .None
+        }
+    }
+}

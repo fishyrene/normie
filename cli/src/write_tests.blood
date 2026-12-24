@@ -1,11 +1,25 @@
-namespace normie
+namespace normie.cli
 
-/// Runs the command as in a terminal where someone types `typed`, and gives all it said.
-fn run_command(models: [ModelInfo], typed: str, name: str) -> str needs { std.sys.Fs } fails { std.Malformed } {
+@derive(normie.Model)
+@normie.Model(table: "members")
+struct Member {
+    @normie.Model(key: true, given: true) member: i64
+    vip: bool = false
+    motto: str = "it's \"$5\""
+}
+@derive(normie.Model)
+@normie.Model(table: "tickets")
+struct Ticket { id: u32, seat: Option<i64> }
+
+fn app() -> Project { Project { root: "/app", name: "app", folder: "db" } }
+
+/// Runs `normie migrate` as in a terminal where someone types `typed`, and gives all it said.
+fn run_command(models: [normie.ModelInfo], typed: str, name: str) -> str needs { std.sys.Fs } fails { std.Malformed } {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text(typed)
         let end = try {
-            write_migration(models, "db", name)?
+            let tables = normie.schema_of(models) catch { normie.Unfit { .. } => fail Halt { why: "unfit" } }
+            write_migration(app(), tables, name)?
             ""
         } catch {
             Halt { why } => "HALT $why"
@@ -15,18 +29,18 @@ fn run_command(models: [ModelInfo], typed: str, name: str) -> str needs { std.sy
     }
 }
 fn files() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !std.sys.Fs.exists("db")? { return "" }
-    let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list("db")?]
+    if !std.sys.Fs.exists("/app/db")? { return "" }
+    let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list("/app/db")?]
     names.sort()
     std.text.join(names, " ")
 }
 /// The model of tickets after an edit: `seat` is called `chair`, or can't be left out any more.
-fn tickets(change: str) -> ModelInfo {
+fn tickets(change: str) -> normie.ModelInfo {
     let m = Ticket.model()
     let seat = m.columns[1].clone()
-    let other = if change == "renamed" { ColumnInfo { field: "chair", column: "chair", ..seat } } else { ColumnInfo { optional: false, ..seat } }
-    let columns: Vec<ColumnInfo> = [m.columns[0].clone(), other]
-    ModelInfo { columns, ..m }
+    let other = if change == "renamed" { normie.ColumnInfo { field: "chair", column: "chair", ..seat } } else { normie.ColumnInfo { optional: false, ..seat } }
+    let columns: Vec<normie.ColumnInfo> = [m.columns[0].clone(), other]
+    normie.ModelInfo { columns, ..m }
 }
 
 test "the first migration, and then nothing to do" {
@@ -36,14 +50,18 @@ test "the first migration, and then nothing to do" {
   + table members
   + table tickets
 
-Wrote db/0001_start.blood. Read it before you use it: normie.migrate(MIGRATIONS) runs it, and after that it can't change any more.
+Wrote db/0001_start.blood. Read it before your program runs it: after that it can't change any more.
+Your program runs it with this line, where it opens the database:
+
+  let _ = normie.migrate(MIGRATIONS)?
+
 
 """
         assert files()? == "0001_start.blood all.blood schema.json"
         // `$$`, quotes and backslashes mean something inside Blood's strings.
-        assert std.sys.Fs.read_text("db/0001_start.blood")? == """
+        assert std.sys.Fs.read_text("/app/db/0001_start.blood")? == """
 /// Written by normie. Change what you like until it ran somewhere that matters.
-namespace normie
+namespace app
 
 const M0001: normie.Migration = normie.Migration { version: 1, name: "start", up: \"\"\"
 CREATE TABLE "members" (
@@ -59,9 +77,9 @@ CREATE TABLE "tickets" (
 \"\"\" }
 
 """
-        assert std.sys.Fs.read_text("db/all.blood")? == """
+        assert std.sys.Fs.read_text("/app/db/all.blood")? == """
 /// Written by normie, for `normie.migrate(MIGRATIONS)`.
-namespace normie
+namespace app
 
 const MIGRATIONS: [normie.Migration; 1] = [M0001]
 
@@ -78,8 +96,8 @@ test "it asks what it can't know" {
         let said = run_command([tickets("renamed")], "yes\n9\n2\n", "")?
         assert said.starts_with("tickets.chair is new. Did it have another name before?\n  1  No, it's new. The old one goes, with what is in it\n  2  Yes, it was seat\nType a number from 1 to 2.\nType a number from 1 to 2.\n\n  ~ tickets.seat is called chair now\n")
         assert files()? == "0001_start.blood 0002_change_tickets_seat.blood all.blood schema.json"
-        assert std.sys.Fs.read_text("db/all.blood")?.contains("[normie.Migration; 2] = [M0001, M0002]")
-        assert std.sys.Fs.read_text("db/0002_change_tickets_seat.blood")?.contains("ALTER TABLE \"tickets\" RENAME COLUMN \"seat\" TO \"chair\";")
+        assert std.sys.Fs.read_text("/app/db/all.blood")?.contains("[normie.Migration; 2] = [M0001, M0002]")
+        assert std.sys.Fs.read_text("/app/db/0002_change_tickets_seat.blood")?.contains("ALTER TABLE \"tickets\" RENAME COLUMN \"seat\" TO \"chair\";")
 
         // A new one instead, back under the old name, that has to have a value.
         let said = run_command([tickets("required")], "1\r\n\n-1", "Seats: \"all\" of\nthem!")?
@@ -88,31 +106,29 @@ test "it asks what it can't know" {
         assert said.ends_with("HALT Nothing was written, as there is a question without an answer. Run it in a terminal.")
         let _ = run_command([tickets("required")], "1\r\n\n-1\n", "Seats: \"all\" of\nthem!")?
         assert files()? == "0001_start.blood 0002_change_tickets_seat.blood 0003_seats_all_of_them.blood all.blood schema.json"
-        let made = std.sys.Fs.read_text("db/0003_seats_all_of_them.blood")?
+        let made = std.sys.Fs.read_text("/app/db/0003_seats_all_of_them.blood")?
         assert made.contains("name: \"Seats: 'all' of them!\"") && made.contains("(\"id\", \"seat\") SELECT \"id\", -1 FROM")
     }
 }
 
 test "it stops when the folder isn't in order" {
     provide { std.sys.MemFs } {
-        assert run_command([], "", "")? == "HALT There are no models to look at."
-        assert run_command([Lost.model()], "", "")?.starts_with("HALT Nothing was written, as these models can't be tables:\n  normie.Lost: what is") && files()? == ""
         let _ = run_command([Ticket.model()], "", "")?
-        let saved = std.sys.Fs.read_text("db/schema.json")?
+        let saved = std.sys.Fs.read_text("/app/db/schema.json")?
 
         // What isn't a migration doesn't matter.
-        std.sys.write_text("db/notes.blood", "")?
-        std.sys.write_text("db/0001_other.blood", "")?
+        std.sys.write_text("/app/db/notes.blood", "")?
+        std.sys.write_text("/app/db/0001_other.blood", "")?
         assert run_command([Ticket.model()], "", "")?.starts_with("HALT db has two migrations with the number 1.")
-        std.sys.Fs.remove("db/0001_other.blood")?
+        std.sys.Fs.remove("/app/db/0001_other.blood")?
 
-        std.sys.write_text("db/schema.json", saved.replace("\"version\": 1", "\"version\": 2"))?
+        std.sys.write_text("/app/db/schema.json", saved.replace("\"version\": 1", "\"version\": 2"))?
         assert run_command([Ticket.model()], "", "")? == "HALT db/schema.json is from another version of normie."
-        std.sys.write_text("db/schema.json", "<<<<<<< main")?
+        std.sys.write_text("/app/db/schema.json", "<<<<<<< main")?
         assert run_command([Ticket.model()], "", "")?.starts_with("HALT Can't read db/schema.json.")
-        std.sys.Fs.remove("db/schema.json")?
+        std.sys.Fs.remove("/app/db/schema.json")?
         assert run_command([Ticket.model()], "", "")?.starts_with("HALT db has migrations, but no schema.json")
-        std.sys.write_text("db/schema.json", saved)?
+        std.sys.write_text("/app/db/schema.json", saved)?
         assert run_command([Ticket.model()], "", "")?.starts_with("Nothing to do")
     }
 }

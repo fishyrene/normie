@@ -1,0 +1,203 @@
+/// Starting from a database that something else made.
+namespace normie.cli
+
+/// Writes a first migration that makes the tables of `file`, unless they are there already. So it does
+/// nothing to that database, and a new one gets the same start.
+fn adopt(p: Project, file: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Halt, std.sys.IoError } {
+    let folder = read_folder(p)?
+    if !folder.files.is_empty() { fail Halt { why: "${p.folder} has migrations already, and adopting is for the first one." } }
+    let found = look_into(file)?
+    if found.made.is_empty() { fail Halt { why: "$file has no tables." } }
+    let name = add_file(p, folder, "start", std.text.join(found.made, "\n"), found.tables)?
+    for t in found.tables.tables { std.sys.Stdio.eprintln("  ${t.name}, with ${count(t.columns.len(), "column")}") }
+    if !found.unknown.is_empty() {
+        std.sys.Stdio.eprintln("\nnormie doesn't know these. A migration that makes their table again would leave them out: write\nthem into it by hand then.\n")
+        for one in found.unknown { std.sys.Stdio.eprintln("  $one") }
+    }
+    std.sys.Stdio.eprintln("\nWrote ${p.folder}/$name, which does nothing to a database that has these tables.\nNow write the models as you want them, and `normie migrate` writes what has to change.")
+}
+
+struct Found {
+    tables: normie.Schema,
+    /// The SQL that makes what isn't there yet.
+    made: Vec<str>,
+    /// What is in there and can't be in a `normie.Schema`.
+    unknown: Vec<str>,
+}
+
+/// Reads a copy, as opening a database already changes its files. What was written last may still be
+/// next to it, in its `-wal`.
+fn look_into(file: str) -> Found needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Halt, std.sys.IoError } {
+    if !std.sys.Fs.exists(file)? { fail Halt { why: "There is no $file." } }
+    let dir = std.r#test.TempDir.with_prefix("normie")?
+    defer { dir.close_quiet() }
+    let copy = "${dir.path()}/copy.db"
+    let _ = std.sys.Fs.copy_file(file, copy)?
+    if std.sys.Fs.exists("$file-wal")? { let _ = std.sys.Fs.copy_file("$file-wal", "$copy-wal")? }
+    try { provide { sql.sqlite.Open(copy, .{}) } { read_tables()? } } catch {
+        Halt { why } => fail Halt { why }
+        sql.Error.Usage { .. } => fail Halt { why: "Blood's SQLite can't open $file. It has something that only the original SQLite knows, such as an\nindex on lower(name)." }
+        e => fail Halt { why: "Can't read $file as a SQLite database: $e." }
+    }
+}
+
+fn read_tables() -> Found needs { sql.Db } fails { Halt, sql.Error } {
+    let out = Found { tables: normie.Schema.empty(), made: [], unknown: [] }
+    let virtual: Vec<str> = []
+    for row in rows_of("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite~_%' ESCAPE '~' ORDER BY type <> 'table', rowid")? {
+        let (kind, name, made) = (text_at(row, 0), text_at(row, 1), text_at(row, 2))
+        if name == "schema_migrations" { fail Halt { why: "This database has migrations from sql.migrate, and normie can't go on from those yet." } }
+        // `notes_data` and others, which the virtual table `notes` keeps for itself.
+        if virtual.any({ v => name.starts_with("${v}_") }) { continue }
+        out.made.push(unless_there(made))
+        if std.text.ascii_lower_str(made).starts_with("create virtual") {
+            virtual.push(name.clone())
+            out.unknown.push("the virtual table $name")
+        } else if kind == "table" {
+            out.tables.tables.push(read_table(name, mut out.unknown)?)
+            for rule in rules_in(made) { out.unknown.push("$rule in $name") }
+        } else if kind != "index" { out.unknown.push("the $kind $name") }
+    }
+    out
+}
+
+/// `CREATE TABLE users(..)` as `CREATE TABLE IF NOT EXISTS users(..);`
+fn unless_there(made: str) -> str {
+    let low = std.text.ascii_lower_str(made)
+    let end: u64 = 0
+    for word in ["table", "index", "view", "trigger"] {
+        let at = (try low.find("$word ")).ok() ?? low.len()
+        if at < low.len() && (end == 0 || at < end) { end = at + word.len() }
+    }
+    let rest = made[end..made.len()].trim()
+    let there = std.text.ascii_lower_str(rest).starts_with("if not exists")
+    "${made[0..end]} ${if there { "" } else { "IF NOT EXISTS " }}$rest;"
+}
+
+/// What `CREATE TABLE` says that a model can't.
+fn rules_in(made: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let low = std.text.ascii_lower_str(made)
+    let i: u64 = 0
+    while i < low.len() {
+        let b = low.byte(i)
+        if closing(b) is .Some(end) {
+            i = ((try low.find_from(end, i + 1)).ok() ?? low.len()) + 1
+            continue
+        }
+        let from = i
+        while i < low.len() && in_word(low.byte(i)) { i += 1 }
+        if i == from {
+            i += 1
+            continue
+        }
+        let rule = match low[from..i] {
+            "check" => "CHECK"
+            "collate" => "COLLATE"
+            "generated" => "GENERATED"
+            "autoincrement" => "AUTOINCREMENT"
+            "deferrable" => "DEFERRABLE"
+            "strict" => "STRICT"
+            "rowid" => "WITHOUT ROWID"
+            "update" => "ON UPDATE"
+            _ => ""
+        }
+        if !rule.is_empty() && !found.contains(rule) { found.push(rule.clone()) }
+    }
+    found
+}
+/// The end of a name or a text that starts with `b`.
+fn closing(b: u8) -> Option<str> {
+    match b {
+        '"' => .Some("\"")
+        '\'' => .Some("'")
+        '`' => .Some("`")
+        '[' => .Some("]")
+        _ => .None
+    }
+}
+
+fn read_table(name: str, mut unknown: Vec<str>) -> normie.Table needs { sql.Db } fails { sql.Error } {
+    let columns: Vec<normie.TableColumn> = []
+    let rows = rows_of("PRAGMA table_info(${quoted(name)})")?
+    let keys: u64 = 0
+    for row in rows { if number_at(row, 5) > 0 { keys += 1 } }
+    for row in rows {
+        // Several columns that are the key together are only unique to normie. See below.
+        let key = keys == 1 && number_at(row, 5) > 0
+        columns.push(normie.TableColumn {
+            name: text_at(row, 1),
+            stored: kind_of(text_at(row, 2), key),
+            optional: !key && number_at(row, 3) == 0,
+            key,
+            default: default_of(text_at(row, 4)),
+            references: .None,
+        })
+    }
+    for row in rows_of("PRAGMA foreign_key_list(${quoted(name)})")? {
+        let there = text_at(row, 2)
+        let column = text_at(row, 4)
+        if column.is_empty() { column = key_of(there)? }
+        let then = std.text.ascii_lower_str(text_at(row, 6))
+        for i in 0..columns.len() {
+            if columns[i].name == text_at(row, 3) { columns[i].references = .Some(normie.Target { table: there.clone(), column: column.clone(), on_delete: if then == "no action" { "" } else { then.clone() } }) }
+        }
+    }
+    let indexes: Vec<normie.Index> = []
+    for row in rows_of("PRAGMA index_list(${quoted(name)})")? {
+        let index = text_at(row, 1)
+        if keys == 1 && text_at(row, 3) == "pk" { continue }
+        let of: Vec<str> = [text_at(c, 2) for c in rows_of("PRAGMA index_info(${quoted(index)})")?]
+        if number_at(row, 4) == 1 || of.contains("") {
+            unknown.push("the index $index")
+            continue
+        }
+        indexes.push(normie.Index { name: index, columns: of, unique: number_at(row, 2) == 1 })
+    }
+    normie.Table { name: name.clone(), columns, indexes }
+}
+fn key_of(table: str) -> str needs { sql.Db } fails { sql.Error } {
+    for row in rows_of("PRAGMA table_info(${quoted(table)})")? { if number_at(row, 5) == 1 { return text_at(row, 1) } }
+    ""
+}
+
+/// How SQLite treats a column of this type. `VARCHAR(255)` is `TEXT` to it, and `TINYINT` is `INTEGER`.
+fn kind_of(written: str, key: bool) -> str {
+    let kind = std.text.ascii_lower_str(written)
+    // Only this very word makes a key number itself.
+    if key && kind.contains("int") { return if kind == "integer" { "INTEGER" } else { written.clone() } }
+    if kind.contains("int") { return "INTEGER" }
+    if kind.contains("char") || kind.contains("clob") || kind.contains("text") { return "TEXT" }
+    if kind.is_empty() || kind.contains("blob") { return "BLOB" }
+    if kind.contains("real") || kind.contains("floa") || kind.contains("doub") { return "REAL" }
+    "NUMERIC"
+}
+
+/// A default the way normie writes it: plain when it's a value, in parentheses when SQLite works it out.
+fn default_of(written: str) -> str {
+    let low = std.text.ascii_lower_str(written)
+    if low is "" | "null" { return "" }
+    if low is "true" | "false" { return if low == "true" { "TRUE" } else { "FALSE" } }
+    if (try std.num.parse_f64(written)).is_ok() { return written.clone() }
+    if written.len() >= 2 && written.starts_with("'") && written.ends_with("'") {
+        let inside = written[1..written.len() - 1].clone().replace("''", "")
+        if !inside.contains("'") { return written.clone() }
+    }
+    if written.starts_with("(") && written.ends_with(")") { return written.clone() }
+    "($written)"
+}
+
+fn rows_of(text: str) -> Vec<sql.Record> needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.Auto, .Query, text, [], 0)? else { return [] }
+    move rows.items
+}
+fn text_at(row: sql.Record, i: u64) -> str {
+    match row.vals[i] {
+        .Text(t) => t.clone()
+        .Int(n) => "$n"
+        .Real(x) => "$x"
+        _ => ""
+    }
+}
+fn number_at(row: sql.Record, i: u64) -> i64 { if row.vals[i] is .Int(n) { n } else { 0 } }
+fn quoted(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }

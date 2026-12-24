@@ -2,12 +2,13 @@
 namespace normie
 
 /// Something only a person knows. `choices` are the names it may have had before, or empty when the
-/// answer is SQL.
+/// answer is SQL. That can be `DELETE_ROWS` as well when `can_delete`.
 @derive(Eq, Show)
 pub struct Question {
     pub key: str,
     pub text: str,
     pub choices: Vec<str>,
+    pub can_delete: bool = false,
 }
 
 /// The answers so far, by the `key` of their question. For a name, an empty one means "it's new".
@@ -23,7 +24,7 @@ pub fn next_question(old: Schema, new: Schema, answers: Answers) -> Option<Quest
         match answers.to("table ${t.name}") {
             .Some(was) => { gone = without(gone, was) }
             .None => {
-                if !gone.is_empty() { return .Some(Question { key: "table ${t.name}", text: "${t.name} is a new table. Did it have another name before?", choices: gone }) }
+                if !gone.is_empty() { return .Some(Question { key: "table ${t.name}", text: "${t.name} is a new table. Did it have another name before?", choices: likely_first(t.name, gone) }) }
             }
         }
     }
@@ -37,7 +38,7 @@ pub fn next_question(old: Schema, new: Schema, answers: Answers) -> Option<Quest
             match answers.to("column ${t.name}.${c.name}") {
                 .Some(was) => { gone = without(gone, was) }
                 .None => {
-                    if !gone.is_empty() { return .Some(Question { key: "column ${t.name}.${c.name}", text: "${t.name}.${c.name} is new. Did it have another name before?", choices: gone }) }
+                    if !gone.is_empty() { return .Some(Question { key: "column ${t.name}.${c.name}", text: "${t.name}.${c.name} is new. Did it have another name before?", choices: likely_first(c.name, gone) }) }
                 }
             }
         }
@@ -47,8 +48,9 @@ pub fn next_question(old: Schema, new: Schema, answers: Answers) -> Option<Quest
         if !shares_columns(before, t) { continue }
         for c in t.columns {
             if !needs_value(before, c) || answers.to("value ${t.name}.${c.name}").is_some() { continue }
-            let why = if before.find(c.name).is_some() { "can't be empty any more. What do the rows get where it is" } else { "is new and can't be empty. What do the rows get that are there already" }
-            return .Some(Question { key: "value ${t.name}.${c.name}", text: "${t.name}.${c.name} $why?", choices: [] })
+            let can_delete = before.find(c.name).is_some()
+            let why = if can_delete { "can't be empty any more. What do the rows get where it is" } else { "is new and can't be empty. What do the rows get that are there already" }
+            return .Some(Question { key: "value ${t.name}.${c.name}", text: "${t.name}.${c.name} $why?", choices: [], can_delete })
         }
     }
     .None
@@ -69,6 +71,14 @@ priv fn needs_value(before: Table, c: TableColumn) -> bool {
         .None => !(c.key && c.stored == "INTEGER")
     }
 }
+
+/// `guildID` before the others, for `guild_id`.
+priv fn likely_first(name: str, names: Vec<str>) -> Vec<str> {
+    let like: Vec<str> = [n.clone() for n in names if plainly(n) == plainly(name)]
+    for n in names { if plainly(n) != plainly(name) { like.push(n.clone()) } }
+    like
+}
+priv fn plainly(name: str) -> str { std.text.ascii_lower_str(name).replace("_", "") }
 
 priv fn without(names: Vec<str>, name: str) -> Vec<str> { [n.clone() for n in names if n != name] }
 

@@ -1,6 +1,6 @@
-/// `normie`, at the root, and its example.
+/// `normie`, at the root, its command, and an example.
 Workspace {
-    members: [".", "examples/blog"]
+    members: [".", "cli", "examples/blog"]
     grants: [
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
     ]

@@ -1,0 +1,61 @@
+namespace normie.cli
+
+test "it finds the package around a folder" {
+    provide { std.sys.MemFs } {
+        for f in ["/w/shop/src/pages", "/w/shop/tools/src", "/w/flat"] { std.sys.Fs.make_dir_all(f)? }
+        std.sys.write_text("/w/workspace.blood", "Workspace { members: [\"shop\", \"shop/tools\", \"flat\"] }")?
+        std.sys.write_text("/w/shop/package.blood", "Package { name: \"shop\" }")?
+        std.sys.write_text("/w/shop/tools/package.blood", "Package { name: \"shop.tools\" }")?
+        std.sys.write_text("/w/flat/package.blood", "Package {\n    name: \"flat\"\n}")?
+
+        assert nearest("/w/shop/src/pages", "package.blood")? == .Some("/w/shop") && nearest("/w", "package.blood")? == .None
+        assert top_of("/w/shop")? == "/w" && top_of("/elsewhere")? == "/elsewhere"
+        // One package inside another keeps its files.
+        assert home_of("/w/shop/src/pages/home.blood")? == "/w/shop" && home_of("/w/shop/tools/src/main.blood")? == "/w/shop/tools"
+
+        assert read_project("/w/shop")?.at("all.blood") == "/w/shop/src/migrations/all.blood"
+        let flat = read_project("/w/flat")?
+        assert flat.name == "flat" && flat.folder == "migrations"
+        std.sys.write_text("/w/flat/package.blood", "Package { name: \"flat\", src: \"code\" }")?
+        assert read_project("/w/flat")?.folder == "code/migrations"
+        std.sys.write_text("/w/flat/package.blood", "Package { version: \"1.0.0\" }")?
+        let nameless: Option<Project> = try read_project("/w/flat")
+        assert nameless is .None
+    }
+}
+
+test "it reads the name of the package, and not one of a dependency" {
+    let text = """
+/// The "shop", with a name: "wrong"
+Package {
+    // name: "wrong"
+    version: "1.0 // name: { \"wrong\""
+    deps: [Dep { name: "normie", source: .Git { url: "https://x.y/z", branch: "main" } }]
+    name : "shop"
+    src: "code"
+}
+"""
+    assert manifest_text(text, "name") == .Some("shop") && manifest_text(text, "src") == .Some("code")
+    assert manifest_text(text, "url") == .None && manifest_text(text, "entry") == .None && manifest_text("Package { name: \"sho", "name") == .None
+}
+
+test "tests have no models" {
+    assert is_test("src/store_tests.blood") && is_test("src/tests.blood") && is_test("tests.blood") && is_test("a_spec.blood")
+    assert !is_test("src/contests.blood") && !is_test("src/tests/people.blood")
+}
+
+fn answer_of(out: str, err: str) -> str {
+    let shop = Project { root: "/shop", name: "shop", folder: "src/migrations" }
+    match try schema_in(shop, std.sys.Output { status: .Code(0), stdout: out.clone(), stderr: err.clone() }) {
+        .Ok(s) => "${s.tables.len()} tables"
+        .Err(e) => e.why
+    }
+}
+test "it understands what Blood answers" {
+    let none = std.json.encode(normie.Schema.empty())
+    assert answer_of("ok 1 passed", "dbg: \"<<normie $none normie>>\"") == "0 tables"
+    assert answer_of("", "<<unfit a\n  b unfit>>") == "These models can't be tables:\n  a\n  b"
+    assert answer_of("error: normie.schema_of is not bound", "").contains("`blood pkg update normie`")
+    assert answer_of("error: shop.x is not bound", "") == "Blood can't read the models:\n\nerror: shop.x is not bound"
+    assert answer_of("<<normie {} normie>>", "").contains("Update both.")
+}

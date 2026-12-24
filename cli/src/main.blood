@@ -1,0 +1,73 @@
+/// `normie migrate`, `normie status` and `normie adopt`.
+namespace normie.cli
+
+const VERSION: str = "0.2.0"
+
+const HELP: str = """
+normie writes migrations: the SQL that makes and changes the tables of your models.
+Run it in the folder of your package, or anywhere inside.
+
+  normie migrate [NAME]   Compare the models with the last migration, and write the next one
+  normie status           Say what changed since the last migration. Exits with 1 if anything did
+  normie adopt FILE       Start from the tables that are in this SQLite file already
+  normie help
+  normie version
+
+Your program runs the migrations itself, with `normie.migrate(MIGRATIONS)` where it opens the
+database.
+
+"""
+
+/// Why the command stopped, for whoever typed it.
+struct Halt { why: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run(std.os.args())? } catch {
+            Halt { why } => {
+                std.sys.Stdio.eprintln(why)
+                1
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("Can't read or write $path.")
+                1
+            }
+        }
+    }
+}
+
+/// The status to exit with.
+fn run(args: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Halt, std.sys.IoError } {
+    let verb = if args.is_empty() { "help" } else { args[0].clone() }
+    for a in args { if a is "-h" | "--help" { verb = "help" } }
+    let rest = if args.is_empty() { [] } else { args.slice(1, args.len()) }
+    if verb != "help" {
+        for a in rest { if a.starts_with("-") { fail Halt { why: "There is no option $a. `normie help` lists what there is." } } }
+    }
+    match verb {
+        "help" => {
+            std.sys.Stdio.write_out(HELP)?
+            0
+        }
+        "version" | "--version" => {
+            std.sys.Stdio.write_out("normie $VERSION\n")?
+            0
+        }
+        "migrate" => {
+            let project = find_project()?
+            write_migration(project, read_models(project)?, std.text.join(rest, " "))?
+            0
+        }
+        "status" => {
+            let project = find_project()?
+            if show_changes(project, read_models(project)?)? { 1 } else { 0 }
+        }
+        "adopt" => {
+            if rest.len() != 1 { fail Halt { why: "Which file is it? `normie adopt bot.db`" } }
+            adopt(find_project()?, rest[0])?
+            0
+        }
+        _ => fail Halt { why: "There is no command $verb. `normie help` lists what there is." }
+    }
+}

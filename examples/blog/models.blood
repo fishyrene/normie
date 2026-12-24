@@ -26,6 +26,3 @@ struct Comment {
     @normie.Model(references: "users.id") author_id: i64
     body: str
 }
-
-/// All of them, for the command that writes migrations.
-fn models() -> Vec<normie.ModelInfo> { [User.model(), Post.model(), Comment.model()] }

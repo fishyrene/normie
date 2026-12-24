@@ -15,15 +15,26 @@ pub struct Step {
 pub fn sqlite_steps(old: Schema, new: Schema, answers: Answers) -> Vec<Step> {
     let out: Vec<Step> = []
     let (now, renames) = after_renames(old, new, answers)
+    // First, as a name that differs only in upper and lower case is taken until then.
+    for t in now.tables {
+        if new.find(t.name).is_none() { out.push(Step { what: "- table ${t.name}, and every row in it", sql: "-- Deletes every row of ${t.name}.\nDROP TABLE ${quoted(t.name)};" }) }
+    }
     for r in renames {
         if r.table.is_empty() {
-            out.push(Step { what: "~ ${r.from} is called ${r.to} now", sql: "ALTER TABLE ${quoted(r.from)} RENAME TO ${quoted(r.to)};" })
+            // `Tags` and `tags` are the same name to SQLite, and it's taken.
+            let same = std.text.ascii_lower_str(r.from) == std.text.ascii_lower_str(r.to)
+            let sql = if same { "ALTER TABLE ${quoted(r.from)} RENAME TO ${quoted("normie_old_${r.to}")};\nALTER TABLE ${quoted("normie_old_${r.to}")} RENAME TO ${quoted(r.to)};" } else { "ALTER TABLE ${quoted(r.from)} RENAME TO ${quoted(r.to)};" }
+            out.push(Step { what: "~ ${r.from} is called ${r.to} now", sql })
         } else {
             out.push(Step { what: "~ ${r.table}.${r.from} is called ${r.to} now", sql: "ALTER TABLE ${quoted(r.table)} RENAME COLUMN ${quoted(r.from)} TO ${quoted(r.to)};" })
         }
     }
-    for t in now.tables {
-        if new.find(t.name).is_none() { out.push(Step { what: "- table ${t.name}, and every row in it", sql: "-- Deletes every row of ${t.name}.\nDROP TABLE ${quoted(t.name)};" }) }
+    // Before anything is made: the names of indexes are taken in the whole database.
+    for t in new.tables {
+        for i in (now.find(t.name) ?? t).indexes {
+            if t.indexes.contains(i) || in_table(i) { continue }
+            out.push(Step { what: "- index ${i.name}", sql: "DROP INDEX ${quoted(i.name)};" })
+        }
     }
     for t in new.tables {
         if now.find(t.name).is_none() { out.push(Step { what: "+ table ${t.name}", sql: std.text.join(create(t, t.name), "\n") }) }
@@ -62,12 +73,17 @@ priv fn change_table(before: Table, t: Table, answers: Answers, mut out: Vec<Ste
         out.push(Step { what: "~ table ${t.name} starts again, without its rows", sql: std.text.join(sql, "\n") })
         return
     }
+    for i in before.indexes {
+        if t.indexes.contains(i) || !in_table(i) { continue }
+        lines.push("- index ${i.name}")
+        again = true
+    }
+    for i in t.indexes {
+        if !before.indexes.contains(i) { lines.push("+ index ${i.name}") }
+    }
     if again {
         out.push(Step { what: std.text.join(lines, "\n"), sql: std.text.join(make_again(before, t, answers), "\n") })
         return
-    }
-    for i in before.indexes {
-        if !t.indexes.contains(i) { out.push(Step { what: "- index ${i.name}", sql: "DROP INDEX ${quoted(i.name)};" }) }
     }
     for c in before.columns {
         if t.find(c.name).is_none() {
@@ -78,9 +94,12 @@ priv fn change_table(before: Table, t: Table, answers: Answers, mut out: Vec<Ste
         if before.find(c.name).is_none() { out.push(Step { what: "+ ${t.name}.${c.name}", sql: "ALTER TABLE ${quoted(t.name)} ADD COLUMN ${column_sql(c)};" }) }
     }
     for i in t.indexes {
-        if !before.indexes.contains(i) { out.push(Step { what: "+ index ${i.name}", sql: create_index(t.name, i) }) }
+        if !before.indexes.contains(i) { out.push(Step { what: "+ index ${i.name}", sql: "${warning(before, i)}${create_index(t.name, i)}" }) }
     }
 }
+
+/// Whether SQLite made it for a `UNIQUE` inside the table. Such an index goes only with the table.
+priv fn in_table(i: Index) -> bool { i.name.starts_with("sqlite_") }
 
 /// What SQLite takes in `ADD COLUMN`: something that is the same for every row there is.
 priv fn can_add(c: TableColumn) -> bool {
@@ -107,39 +126,60 @@ priv fn differences(was: TableColumn, c: TableColumn) -> Vec<str> {
     out
 }
 
+/// The answer to a question about empty cells that leaves out their rows.
+pub const DELETE_ROWS: str = "delete"
+
 /// Makes `t` next to the old table, copies the rows, and puts it in its place.
 priv fn make_again(before: Table, t: Table, answers: Answers) -> Vec<str> {
     let into: Vec<str> = []
     let from: Vec<str> = []
+    let only: Vec<str> = []
     let out: Vec<str> = ["-- SQLite can't change this in place, so the table is made again and its rows are copied."]
     for c in before.columns {
         if t.find(c.name).is_none() { out.push("-- Deletes what is in ${t.name}.${c.name}.") }
     }
     for c in t.columns {
-        let value = answers.to("value ${t.name}.${c.name}") ?? c.default
-        match before.find(c.name) {
-            .Some(was) => {
-                if was.stored != c.stored { out.push("-- Look at ${t.name}.${c.name}: it was ${was.stored}, and what doesn't fit in ${c.stored} is copied as it is.") }
+        let answer = answers.to("value ${t.name}.${c.name}")
+        let .Some(was) = before.find(c.name) else {
+            // Left out, it gets its default, its number, or nothing.
+            if answer is .Some(value) {
                 into.push(quoted(c.name))
-                from.push(if was.optional && !c.optional { "COALESCE(${quoted(c.name)}, $value)" } else { quoted(c.name) })
+                from.push(value.clone())
             }
-            .None => {
-                // Left out, it gets its default, its number, or nothing.
-                if answers.to("value ${t.name}.${c.name}").is_some() {
-                    into.push(quoted(c.name))
-                    from.push(value)
-                }
-            }
+            continue
         }
+        let cell = quoted(c.name)
+        if c.stored == "INTEGER" && was.stored is "REAL" | "NUMERIC" {
+            out.push("-- What is after the point in ${t.name}.${c.name} goes.")
+            cell = "CASE typeof($cell) WHEN 'real' THEN CAST($cell AS INTEGER) ELSE $cell END"
+        } else if was.stored != c.stored {
+            out.push("-- Look at ${t.name}.${c.name}: it was ${was.stored}, and what doesn't fit in ${c.stored} is copied as it is.")
+        }
+        if was.optional && !c.optional {
+            if answer == .Some(DELETE_ROWS) {
+                out.push("-- Deletes the rows where ${t.name}.${c.name} is empty.")
+                only.push("${quoted(c.name)} IS NOT NULL")
+            } else { cell = "COALESCE($cell, ${answer ?? c.default})" }
+        }
+        into.push(quoted(c.name))
+        from.push(cell)
     }
     let beside = "normie_new_${t.name}"
     let made = create(t, beside)
     out.push(made[0].clone())
-    out.push("INSERT INTO ${quoted(beside)} (${std.text.join(into, ", ")}) SELECT ${std.text.join(from, ", ")} FROM ${quoted(t.name)};")
+    let which = if only.is_empty() { "" } else { " WHERE ${std.text.join(only, " AND ")}" }
+    out.push("INSERT INTO ${quoted(beside)} (${std.text.join(into, ", ")}) SELECT ${std.text.join(from, ", ")} FROM ${quoted(t.name)}$which;")
     out.push("DROP TABLE ${quoted(t.name)};")
     out.push("ALTER TABLE ${quoted(beside)} RENAME TO ${quoted(t.name)};")
-    for i in t.indexes { out.push(create_index(t.name, i)) }
+    for i in t.indexes { out.push("${warning(before, i)}${create_index(t.name, i)}") }
     out
+}
+
+/// Above an index that the rows may not fit.
+priv fn warning(before: Table, i: Index) -> str {
+    if !i.unique { return "" }
+    for old in before.indexes { if old.unique && old.columns == i.columns { return "" } }
+    "-- Fails when rows share the same ${std.text.join(i.columns, ", ")}. Delete all but one of them first.\n"
 }
 
 /// The table under the name `called`, and then its indexes.

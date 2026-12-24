@@ -2,6 +2,9 @@
 
 An ORM for [Blood](https://github.com/anomalyco/blood), somewhere between Drizzle and Prisma: tables are structs, and so is everything you read from them and write to them. It runs on Blood's own `sql` package.
 
+> [!WARNING]
+> **Don't rely on it in production yet.** Blood is pre-alpha, and its cryptography and TLS are unaudited.
+
 Made with Blood 0.0.21, for SQLite so far.
 
 ## Adding it
@@ -10,14 +13,18 @@ In `package.blood`, and then `blood pkg lock`:
 
 ```blood
 deps: [
-    Dep { name: "normie", source: .Git { url: "https://github.com/fishyrene/normie", branch: "main" }, caps: [.Clock, .Env, .Fs, .Stdio] }
+    Dep { name: "normie", source: .Git { url: "https://github.com/fishyrene/normie", branch: "main" }, caps: [.Clock] }
     Dep { name: "sql", source: .Blood, caps: [.Clock] }
     Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
 ]
 grants: [Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }]
 ```
 
-normie itself touches files and the terminal only in the command that writes [migrations](#migrations).
+There is also a command, `normie`, which writes [migrations](#migrations). Build it from a clone of this repository, into a folder of your `PATH`:
+
+```sh
+blood build normie.cli.main -o ~/.local/bin/normie
+```
 
 ## Tables
 
@@ -63,19 +70,11 @@ An `Option` is a column that can be `NULL`. A type of your own works once it has
 
 normie writes the SQL that makes and changes your tables, you read it, and your program runs it.
 
-Start `main` with this line. It has all of your models, and a folder for the files, counted from where you run it:
-
-```blood
-if normie.migration_command([User.model(), Post.model()], "src/migrations") is .Some(status) { return status }
-```
-
-Now this writes `src/migrations/0001_start.blood`:
-
 ```sh
-blood run app.main -- migration
+normie migrate
 ```
 
-Next to it is `MIGRATIONS`, the list of all of them. Give it to `normie.migrate` where you open the database:
+Run it in your package. It finds the models by itself, and writes `src/migrations/0001_start.blood`. Next to that is `MIGRATIONS`, the list of all of them. Give it to `normie.migrate` where you open the database:
 
 ```blood
 let _ = normie.migrate(MIGRATIONS)?
@@ -83,7 +82,7 @@ let _ = normie.migrate(MIGRATIONS)?
 
 It runs what didn't run before, all of it or nothing, so call it each time the program starts.
 
-After a change in the models, run the command again. You can give the migration a name: `-- migration add slugs`. It asks what it can't know:
+After a change in the models, run the command again. You can name the migration, as in `normie migrate add slugs`. It asks what it can't know:
 
 ```
 posts.headline is new. Did it have another name before?
@@ -91,12 +90,24 @@ posts.headline is new. Did it have another name before?
   2  Yes, it was title
 ```
 
+| Command | What it does |
+|---|---|
+| `normie migrate [NAME]` | Writes the next migration |
+| `normie status` | Says what changed in the models since the last one, and writes nothing. It exits with 1 if anything did, so CI can notice a migration that somebody forgot |
+| `normie adopt FILE` | Starts from a database that something else made |
+
 - Read what it wrote. Where something gets deleted, a comment says so.
 - You can change the SQL until it ran somewhere that matters. A migration that changed after it ran fails with `MigrationMismatch`.
 - Keep the whole folder in Git, `schema.json` too: that is what the models are compared with. To take back the last migration, restore the folder and run the command again.
 - For a migration of your own, add a file like the others, and list it in `all.blood`.
 - Use `normie.migrate` and not `sql.migrate`. SQLite can't change most things about a column, so the table is made again and its rows are copied. With `sql.migrate`, rows of other tables that point at it would be deleted on the way.
-- normie can't take over tables that something else made yet.
+- The command asks `blood` what your models say. Mistakes inside your functions don't matter to it, but it stops at broken syntax and at names that mean nothing.
+
+### A database that is there already
+
+`normie adopt old.db` reads the tables of a SQLite file, which it doesn't change, and writes a first migration that makes the same ones where they are missing. So your old database and a new one start out equal. Then write the models the way you want them, and `normie migrate` gets you there: other names, other types, columns that can't be empty any more.
+
+Copy the file before your program runs that for the first time, as there is no way back. normie knows columns, keys, foreign keys and indexes. It lists what else it finds, such as triggers or a `CHECK`.
 
 ## Reading
 
@@ -250,5 +261,4 @@ blood test
 blood check
 blood lint
 blood run blog.main
-blood run blog.main -- migration
 ```

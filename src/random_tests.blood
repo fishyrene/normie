@@ -8,9 +8,10 @@ struct Pile { tables: Map<str, Vec<Map<str, str>>> }
 fn one_of_these(mut r: std.rand.Rng, from: Vec<str>) -> str { from[r.below(from.len())].clone() }
 fn chance(mut r: std.rand.Rng, n: u64) -> bool { r.below(n) == 0 }
 
-fn random_schema(mut r: std.rand.Rng) -> Schema {
-    let names: Vec<str> = [n.clone() for n in ["t1", "t2", "t3"] if !chance(mut r, 3)]
-    if names.is_empty() { names.push("t1") }
+/// `first` is the name of the table that may change only in upper and lower case.
+fn random_schema(mut r: std.rand.Rng, first: str) -> Schema {
+    let names: Vec<str> = [n.clone() for n in [first.clone(), "t2", "t3"] if !chance(mut r, 3)]
+    if names.is_empty() { names.push(first.clone()) }
     // The key of each table is there first, so that others can point at it.
     let keys: Vec<TableColumn> = [TableColumn { key: true, ..blank(if chance(mut r, 5) { "code" } else { "id" }, if chance(mut r, 4) { "TEXT" } else { "INTEGER" }) } for _ in names]
     let tables: Vec<Table> = []
@@ -80,9 +81,10 @@ fn random_answers(mut r: std.rand.Rng, old: Schema, new: Schema) -> Answers {
         let dot = (try place.find(".")).ok() ?? place.len()
         let now = (new.find(place[0..dot].clone()) ?? Table { name: "", columns: [], indexes: [] }).find(place[std.num.min(dot + 1, place.len())..place.len()].clone())
         if q.choices.is_empty() {
-            if now is .Some(c) { answer = if c.key { "'n' || rowid" } else if c.references.is_some() { "1" } else if c.stored == "TEXT" { "'v'" } else { "7" } }
+            if now is .Some(c) { answer = if q.can_delete && chance(mut r, 2) { DELETE_ROWS } else if c.key { "'n' || rowid" } else if c.references.is_some() { "1" } else if c.stored == "TEXT" { "'v'" } else { "7" } }
         } else if !chance(mut r, 3) {
             answer = one_of_these(mut r, q.choices)
+            if place == "T1" && old.find("t1").is_some() { answer = if q.choices.contains("t1") { "t1" } else { "" } }
             // A key takes what is in another column only when that is a key's worth of values.
             if now is .Some(c) { if c.key && !(source_of(old, answers, place[0..dot].clone()).find(answer) is .Some(was) && was.key && was.stored == c.stored) { answer = "" } }
         }
@@ -111,18 +113,21 @@ fn moved(old: Schema, new: Schema, answers: Answers, pile: Pile) -> Pile {
             place += 1
             if from.is_empty() { break }
             let now: Map<str, str> = Map.new()
+            let stays = true
             for c in t.columns {
                 let value = worked_out(answers.to("value ${t.name}.${c.name}") ?? c.default, place)
                 let cell = match from.lookup(c.name) {
                     .Some(was) => {
                         let there = row.lookup(was) ?? "?"
-                        if there == "NULL" && !c.optional { value } else { there }
+                        if there == "NULL" && !c.optional && value == DELETE_ROWS { stays = false }
+                        let whole = c.stored == "INTEGER" && (before.find(was) ?? c).stored == "REAL"
+                        if there == "NULL" && !c.optional { value } else if whole { there.split(".")[0].clone() } else { there }
                     }
                     .None => if c.key && c.stored == "INTEGER" { "#" } else { value }
                 }
                 now.insert(c.name.clone(), cell)
             }
-            rows.push(now)
+            if stays { rows.push(now) }
         }
         out.tables.insert(t.name.clone(), rows)
     }
@@ -206,7 +211,7 @@ fn sql_for(old: Schema, new: Schema, answers: Answers) -> str { std.text.join([s
 
 /// Whether the rows could come along.
 fn try_one(mut r: std.rand.Rng) -> bool needs { sql.Db, std.sys.Clock, std.test.Asserts } fails { sql.Error } {
-    let (old, new) = (random_schema(mut r), random_schema(mut r))
+    let (old, new) = (random_schema(mut r, "t1"), random_schema(mut r, one_of_these(mut r, ["t1", "T1"])))
     let answers = random_answers(mut r, old, new)
     let pile = fill(old)
     let first = Migration { version: 1, name: "old", up: "${sql_for(Schema.empty(), old, Answers.new())}\n${inserts(old, pile)}" }
