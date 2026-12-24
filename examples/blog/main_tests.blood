@@ -2,7 +2,7 @@ namespace blog
 
 test "the front page has everything in four queries" {
     provide { std.sys.Host, sql.sqlite.Memory } {
-        let _ = sql.migrate(MIGRATIONS)?
+        open_blog()?
         // Posts, authors, comments and the authors of comments.
         provide { sql.QueryBudget(4) } {
             let page = front_page()?
@@ -15,7 +15,7 @@ test "the front page has everything in four queries" {
 
 test "publish, visit and remove" {
     provide { std.sys.Host, sql.sqlite.Memory } {
-        let _ = sql.migrate(MIGRATIONS)?
+        open_blog()?
         let post = publish(2, "New")?
         assert post.id == 4 && post.views == 0
         visit(4)?

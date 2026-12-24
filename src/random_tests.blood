@@ -1,0 +1,251 @@
+/// Random tables with rows in them, changed into other random tables. What should come out is worked
+/// out here a second time, without SQL.
+namespace normie
+
+/// Three rows for each table: the text of every cell, by column. `NULL` is nothing.
+struct Pile { tables: Map<str, Vec<Map<str, str>>> }
+
+fn one_of_these(mut r: std.rand.Rng, from: Vec<str>) -> str { from[r.below(from.len())].clone() }
+fn chance(mut r: std.rand.Rng, n: u64) -> bool { r.below(n) == 0 }
+
+fn random_schema(mut r: std.rand.Rng) -> Schema {
+    let names: Vec<str> = [n.clone() for n in ["t1", "t2", "t3"] if !chance(mut r, 3)]
+    if names.is_empty() { names.push("t1") }
+    // The key of each table is there first, so that others can point at it.
+    let keys: Vec<TableColumn> = [TableColumn { key: true, ..blank(if chance(mut r, 5) { "code" } else { "id" }, if chance(mut r, 4) { "TEXT" } else { "INTEGER" }) } for _ in names]
+    let tables: Vec<Table> = []
+    for i in 0..names.len() {
+        let columns: Vec<TableColumn> = [keys[i].clone()]
+        let indexes: Vec<Index> = []
+        for name in ["a", "b", "c", "d"] {
+            if chance(mut r, 3) { continue }
+            let c = blank(name, one_of_these(mut r, ["TEXT", "INTEGER", "REAL"]))
+            c.optional = chance(mut r, 2)
+            if chance(mut r, 3) { c.default = one_of_these(mut r, if c.stored == "TEXT" { ["'it''s'", "('d' || 1)"] } else { ["5", "-1", "(1 + 1)"] }) }
+            if chance(mut r, 6) {
+                let there = r.below(names.len())
+                c.stored = keys[there].stored.clone()
+                c.references = .Some(Target { table: names[there].clone(), column: keys[there].name.clone(), on_delete: if c.optional { one_of_these(mut r, ["", "cascade", "set null"]) } else { one_of_these(mut r, ["", "cascade"]) } })
+            }
+            if chance(mut r, 3) {
+                // Rows that are there may all get the same default, so that can't be unique.
+                let unique = c.optional && c.default.is_empty() && chance(mut r, 2)
+                indexes.push(Index { name: "${names[i]}_${name}_${if unique { "unique" } else { "index" }}", columns: [name.clone()], unique })
+            }
+            columns.push(c)
+        }
+        tables.push(Table { name: names[i].clone(), columns, indexes })
+    }
+    Schema { version: SCHEMA_VERSION, tables }
+}
+fn blank(name: str, stored: str) -> TableColumn { TableColumn { name: name.clone(), stored: stored.clone(), optional: false, key: false, default: "", references: .None } }
+
+fn fill(s: Schema) -> Pile {
+    let out = Pile { tables: Map.new() }
+    for t in s.tables {
+        let rows: Vec<Map<str, str>> = []
+        for i in 1u64..=3 {
+            let row: Map<str, str> = Map.new()
+            for c in t.columns {
+                row.insert(c.name.clone(), if c.optional && i == 3 { "NULL" } else if c.key || c.references.is_some() { "$i" } else if c.stored == "TEXT" { "${c.name}$i" } else if c.stored == "REAL" { "$i.25" } else { "${100 + i}" })
+            }
+            rows.push(row)
+        }
+        out.tables.insert(t.name.clone(), rows)
+    }
+    out
+}
+fn inserts(s: Schema, pile: Pile) -> str {
+    let out: Vec<str> = []
+    for t in s.tables {
+        let names: Vec<str> = [quoted(c.name) for c in t.columns]
+        for row in pile.tables.lookup(t.name) ?? [] {
+            let cells: Vec<str> = []
+            for c in t.columns {
+                let cell = row.lookup(c.name) ?? "NULL"
+                cells.push(if cell == "NULL" || c.stored != "TEXT" { cell } else { "'$cell'" })
+            }
+            out.push("INSERT INTO ${quoted(t.name)} (${std.text.join(names, ", ")}) VALUES (${std.text.join(cells, ", ")});")
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Somebody who answers anything that can work.
+fn random_answers(mut r: std.rand.Rng, old: Schema, new: Schema) -> Answers {
+    let answers = Answers.new()
+    while next_question(old, new, answers) is .Some(q) {
+        let answer = ""
+        let place = q.key.split(" ")[1].clone()
+        let dot = (try place.find(".")).ok() ?? place.len()
+        let now = (new.find(place[0..dot].clone()) ?? Table { name: "", columns: [], indexes: [] }).find(place[std.num.min(dot + 1, place.len())..place.len()].clone())
+        if q.choices.is_empty() {
+            if now is .Some(c) { answer = if c.key { "'n' || rowid" } else if c.references.is_some() { "1" } else if c.stored == "TEXT" { "'v'" } else { "7" } }
+        } else if !chance(mut r, 3) {
+            answer = one_of_these(mut r, q.choices)
+            // A key takes what is in another column only when that is a key's worth of values.
+            if now is .Some(c) { if c.key && !(source_of(old, answers, place[0..dot].clone()).find(answer) is .Some(was) && was.key && was.stored == c.stored) { answer = "" } }
+        }
+        answers.known.insert(q.key.clone(), answer)
+    }
+    answers
+}
+/// What the table was, or an empty one when it is new.
+fn source_of(old: Schema, answers: Answers, table: str) -> Table {
+    old.find(table) ?? (old.find(answers.to("table $table") ?? "") ?? Table { name: "", columns: [], indexes: [] })
+}
+
+/// The rows as they should be afterwards. `#` is a key that the database picked.
+fn moved(old: Schema, new: Schema, answers: Answers, pile: Pile) -> Pile {
+    let out = Pile { tables: Map.new() }
+    for t in new.tables {
+        let before = source_of(old, answers, t.name)
+        let rows: Vec<Map<str, str>> = []
+        let from: Map<str, str> = Map.new()
+        for c in t.columns {
+            let was = if before.find(c.name).is_some() { c.name.clone() } else { answers.to("column ${t.name}.${c.name}") ?? "" }
+            if !was.is_empty() { from.insert(c.name.clone(), was) }
+        }
+        let place: u64 = 0
+        for row in pile.tables.lookup(before.name) ?? [] {
+            place += 1
+            if from.is_empty() { break }
+            let now: Map<str, str> = Map.new()
+            for c in t.columns {
+                let value = worked_out(answers.to("value ${t.name}.${c.name}") ?? c.default, place)
+                let cell = match from.lookup(c.name) {
+                    .Some(was) => {
+                        let there = row.lookup(was) ?? "?"
+                        if there == "NULL" && !c.optional { value } else { there }
+                    }
+                    .None => if c.key && c.stored == "INTEGER" { "#" } else { value }
+                }
+                now.insert(c.name.clone(), cell)
+            }
+            rows.push(now)
+        }
+        out.tables.insert(t.name.clone(), rows)
+    }
+    out
+}
+/// What the SQL in this file works out to.
+fn worked_out(sql: str, row: u64) -> str {
+    match sql {
+        "" => "NULL"
+        "'it''s'" => "it's"
+        "('d' || 1)" => "d1"
+        "(1 + 1)" => "2"
+        "'n' || rowid" => "n$row"
+        "'v'" => "v"
+        _ => sql.clone()
+    }
+}
+fn points_at_nothing(s: Schema, pile: Pile) -> bool {
+    for t in s.tables {
+        for c in t.columns {
+            let .Some(there) = c.references else { continue }
+            let keys: Vec<str> = []
+            for row in pile.tables.lookup(there.table) ?? [] { keys.push(row.lookup(there.column) ?? "?") }
+            if keys.contains("#") { keys = ["1", "2", "3"] }
+            for row in pile.tables.lookup(t.name) ?? [] {
+                let cell = row.lookup(c.name) ?? "?"
+                if cell != "NULL" && !keys.contains(cell) { return true }
+            }
+        }
+    }
+    false
+}
+
+fn rows_of(text: str) -> Vec<sql.Record> needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.Auto, .Returning, text, [], 0)? else { return [] }
+    move rows.items
+}
+/// `101` and `101.0` are the same here: a column may have changed its type.
+fn cell_text(v: sql.Val) -> str {
+    match v {
+        .Null => "NULL"
+        .Int(n) => "$n"
+        .Real(x) => {
+            let out = "$x"
+            if out.ends_with(".0") { out[0..out.len() - 2].clone() } else { out }
+        }
+        .Text(t) => if t.ends_with(".0") { t[0..t.len() - 2].clone() } else { t.clone() }
+        _ => "?"
+    }
+}
+fn lines_of(text: str, cells: [u64]) -> str needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = [std.text.join([cell_text(row.vals[i]) for i in cells], "|") for row in rows_of(text)?]
+    out.sort()
+    std.text.join(out, "\n")
+}
+/// Everything the database says about its tables, whatever the order of their columns.
+fn structure(s: Schema) -> str needs { sql.Db } fails { sql.Error } {
+    let out = lines_of("SELECT name FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%'", [0])?
+    for t in s.tables {
+        out.push("\n== ${t.name}\n${lines_of("PRAGMA table_info(${t.name})", [1, 2, 3, 4, 5])?}\n${lines_of("PRAGMA foreign_key_list(${t.name})", [2, 3, 4, 6])?}")
+        for i in t.indexes { out.push("\n${i.name} ${lines_of("PRAGMA index_info(${i.name})", [2])?}") }
+        out.push("\n${lines_of("PRAGMA index_list(${t.name})", [1, 2])?}")
+    }
+    out
+}
+/// The rows in the database, and the same from `pile`.
+fn contents(t: Table, pile: Pile) -> (str, str) needs { sql.Db } fails { sql.Error } {
+    let want: Vec<str> = []
+    let numbered = false
+    for row in pile.tables.lookup(t.name) ?? [] {
+        want.push(std.text.join([row.lookup(c.name) ?? "?" for c in t.columns], "|"))
+        for c in t.columns { if row.lookup(c.name) == .Some("#") { numbered = true } }
+    }
+    want.sort()
+    let names: Vec<str> = [if numbered && c.key { "'#'" } else { quoted(c.name) } for c in t.columns]
+    let all: Vec<u64> = [i for i in 0..names.len()]
+    (lines_of("SELECT ${std.text.join(names, ", ")} FROM ${quoted(t.name)}", all)?, std.text.join(want, "\n"))
+}
+
+fn sql_for(old: Schema, new: Schema, answers: Answers) -> str { std.text.join([s.sql.clone() for s in sqlite_steps(old, new, answers)], "\n") }
+
+/// Whether the rows could come along.
+fn try_one(mut r: std.rand.Rng) -> bool needs { sql.Db, std.sys.Clock, std.test.Asserts } fails { sql.Error } {
+    let (old, new) = (random_schema(mut r), random_schema(mut r))
+    let answers = random_answers(mut r, old, new)
+    let pile = fill(old)
+    let first = Migration { version: 1, name: "old", up: "${sql_for(Schema.empty(), old, Answers.new())}\n${inserts(old, pile)}" }
+    let second = Migration { version: 2, name: "new", up: "${sql_for(old, new, answers)}\n" }
+    if (try migrate([first.clone()])) is .Err(e) { std.r#test.fail_msg("$e in the first\n${first.up}") }
+    let before = structure(old)?
+    let want = moved(old, new, answers, pile)
+    let ran = try migrate([first, second.clone()])
+    let story = "\nFROM\n${sql_for(Schema.empty(), old, Answers.new())}\nWITH\n${second.up}"
+    if points_at_nothing(new, want) {
+        std.r#test.assert_eq("refused$story", "${ran is .Err(.ForeignKeyViolation)}", "true")
+        std.r#test.assert_eq("untouched$story", structure(old)?, before)
+        for t in old.tables {
+            let (has, had) = contents(t, pile)?
+            std.r#test.assert_eq("rows of ${t.name} untouched$story", has, had)
+        }
+        return false
+    }
+    if ran is .Err(e) { std.r#test.fail_msg("$e$story") }
+    for t in new.tables {
+        let (has, should) = contents(t, want)?
+        std.r#test.assert_eq("rows of ${t.name}$story", has, should)
+    }
+    let changed = structure(new)?
+    let fresh = provide { sql.sqlite.Memory } {
+        let _ = migrate([Migration { version: 1, name: "new", up: sql_for(Schema.empty(), new, Answers.new()) }])?
+        structure(new)?
+    }
+    std.r#test.assert_eq("tables$story", changed, fresh)
+    std.r#test.assert_eq("foreign keys", lines_of("PRAGMA foreign_keys", [0])?, "1")
+    true
+}
+
+test "random tables come out as they should" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let came: u64 = 0
+    provide { std.sys.Host } {
+        for _ in 0..20 { provide { sql.sqlite.Memory } { if try_one(mut r)? { came += 1 } } }
+    }
+    // The others have a foreign key that points at nothing afterwards.
+    assert came >= 5
+}

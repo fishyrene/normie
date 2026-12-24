@@ -1,0 +1,87 @@
+namespace normie
+
+/// Everything a model can say about its table.
+@derive(normie.Model, Eq, Show)
+@normie.Model(table: "goods")
+struct Good {
+    @normie.Model(key: true) sku: str
+    @normie.Model(stored: "TEXT") kind: Sku
+    @normie.Model(references: "purses.id", on_delete: "set null") owner_id: Option<i64>
+    @normie.Model(references: "goods.sku", on_delete: "cascade", back: "parts") part_of: Option<str>
+    @normie.Model(index: true) price: f64 = 2.5
+    @normie.Model(column: "shopName") shop: str = "it's $$5"
+    @normie.Model(unique_with: "shop, kind") shelf: i64 = -3
+    @normie.Model(unique: true) code: Option<Vec<u8>>
+    sold: bool = false
+    @normie.Model(default: "CURRENT_TIMESTAMP") since: str
+}
+@derive(normie.Model, Eq, Show)
+@normie.Model(table: "lost")
+struct Lost {
+    id: i64
+    kind: Sku
+    @normie.Model(references: "nowhere.id") nowhere_id: i64
+    @normie.Model(references: "purses.id") purse_id: str
+    @normie.Model(references: "purses.shop") shop: str
+    @normie.Model(references: "purses.nothing") nothing: i64
+}
+
+priv fn made_of(models: [ModelInfo]) -> str fails { Unfit } {
+    std.text.join([s.sql.clone() for s in sqlite_steps(Schema.empty(), schema_of(models)?, Answers.new())], "\n")
+}
+
+test "a table has all that its model says" {
+    assert made_of([Good.model(), Purse.model()])? == """
+CREATE TABLE "goods" (
+    "sku" TEXT NOT NULL PRIMARY KEY,
+    "kind" TEXT NOT NULL,
+    "owner_id" INTEGER REFERENCES "purses"("id") ON DELETE SET NULL,
+    "part_of" TEXT REFERENCES "goods"("sku") ON DELETE CASCADE,
+    "price" REAL NOT NULL DEFAULT 2.5,
+    "shopName" TEXT NOT NULL DEFAULT 'it''s $$5',
+    "shelf" INTEGER NOT NULL DEFAULT -3,
+    "code" BLOB,
+    "sold" INTEGER NOT NULL DEFAULT FALSE,
+    "since" TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
+);
+CREATE UNIQUE INDEX "goods_shopName_kind_shelf_unique" ON "goods"("shopName", "kind", "shelf");
+CREATE UNIQUE INDEX "goods_code_unique" ON "goods"("code");
+CREATE INDEX "goods_owner_id_index" ON "goods"("owner_id");
+CREATE INDEX "goods_part_of_index" ON "goods"("part_of");
+CREATE INDEX "goods_price_index" ON "goods"("price");
+CREATE TABLE "purses" (
+    "id" INTEGER PRIMARY KEY,
+    "shop" TEXT NOT NULL,
+    "user_id" INTEGER NOT NULL,
+    "coins" INTEGER NOT NULL DEFAULT 100,
+    "openedOn" TEXT NOT NULL DEFAULT ('today'),
+    "note" TEXT
+);
+"""
+}
+
+test "a table from a model takes what the model writes" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        sql.exec_script(made_of([Good.model(), Purse.model()])?)?
+        let purse = purse("a", 1, 5).run()?
+        let good = Good.create(Good.New { sku: "x", kind: sku("k"), owner_id: .Some(purse.id) }).run()?
+        assert good.price == 2.5 && good.shop == "it's $$5" && good.shelf == -3 && !good.sold && good.since.starts_with("2")
+        assert (try Good.create(Good.New { sku: "y", kind: sku("k") }).run()) is .Err(.UniqueViolation)
+        let part = Good.create(Good.New { sku: "z", kind: sku("k2"), part_of: .Some("x"), code: .Some([1, 2]) }).run()?
+        assert get<Good, str>("z")? == .Some(part)
+        assert delete<Purse>(any()).run()? == 1 && get<Good, str>("x")?.is_some() && find<Good>().filter(Good.c().owner_id.is_null()).count()? == 2
+        assert delete<Good>(Good.c().sku.eq("x")).run()? == 1 && find<Good>().count()? == 0
+    }
+}
+
+test "models that can't be tables" {
+    let .Err(e) = try schema_of([Purse.model(), Lost.model(), Purse.model()]) else { return std.r#test.fail_msg("they can") }
+    assert e.why == [
+        "normie.Lost: what is the normie.Sku in kind to the database? Say @normie.Model(stored: \"TEXT\"), or another type",
+        "normie.Lost: nowhere_id points at nowhere, and no model in the list has that table",
+        "normie.Lost: purse_id is str, but purses.id is i64",
+        "normie.Lost: shop points at purses.shop, which has to be the key or unique",
+        "normie.Lost: nothing points at purses.nothing, and there is no such column",
+        "normie.Purse: another model has the table purses already",
+    ]
+}

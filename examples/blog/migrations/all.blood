@@ -1,0 +1,4 @@
+/// Written by normie, for `normie.migrate(MIGRATIONS)`.
+namespace blog
+
+const MIGRATIONS: [normie.Migration; 1] = [M0001]

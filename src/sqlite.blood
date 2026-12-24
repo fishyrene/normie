@@ -1,0 +1,170 @@
+/// Changes to tables, as SQL for SQLite.
+namespace normie
+
+/// One change: a line for people, and the SQL that makes it.
+@derive(Eq, Show)
+pub struct Step {
+    pub what: str,
+    pub sql: str,
+}
+
+/// How to get from `old` to `new`, once `next_question` has nothing left to ask.
+///
+/// SQLite can add, rename and drop a column. For anything else the table is made again and its rows
+/// are copied, which is only safe while foreign keys are off: `normie.migrate` sees to that.
+pub fn sqlite_steps(old: Schema, new: Schema, answers: Answers) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let (now, renames) = after_renames(old, new, answers)
+    for r in renames {
+        if r.table.is_empty() {
+            out.push(Step { what: "~ ${r.from} is called ${r.to} now", sql: "ALTER TABLE ${quoted(r.from)} RENAME TO ${quoted(r.to)};" })
+        } else {
+            out.push(Step { what: "~ ${r.table}.${r.from} is called ${r.to} now", sql: "ALTER TABLE ${quoted(r.table)} RENAME COLUMN ${quoted(r.from)} TO ${quoted(r.to)};" })
+        }
+    }
+    for t in now.tables {
+        if new.find(t.name).is_none() { out.push(Step { what: "- table ${t.name}, and every row in it", sql: "-- Deletes every row of ${t.name}.\nDROP TABLE ${quoted(t.name)};" }) }
+    }
+    for t in new.tables {
+        if now.find(t.name).is_none() { out.push(Step { what: "+ table ${t.name}", sql: std.text.join(create(t, t.name), "\n") }) }
+    }
+    for t in new.tables {
+        if now.find(t.name) is .Some(before) { change_table(before, t, answers, mut out) }
+    }
+    out
+}
+
+priv fn change_table(before: Table, t: Table, answers: Answers, mut out: Vec<Step>) {
+    let again = false
+    let lines: Vec<str> = []
+    for c in before.columns {
+        if t.find(c.name).is_some() { continue }
+        lines.push("- ${t.name}.${c.name}, and what is in it")
+        if c.key || c.references.is_some() { again = true }
+    }
+    for c in t.columns {
+        match before.find(c.name) {
+            .Some(was) => {
+                if was != c {
+                    lines.push("~ ${t.name}.${c.name} ${std.text.join(differences(was, c), ", ")}")
+                    again = true
+                }
+            }
+            .None => {
+                lines.push("+ ${t.name}.${c.name}")
+                if !can_add(c) { again = true }
+            }
+        }
+    }
+    if !shares_columns(before, t) {
+        let sql: Vec<str> = ["-- Nothing in ${t.name} stays, so this deletes every row of it.", "DROP TABLE ${quoted(t.name)};"]
+        for line in create(t, t.name) { sql.push(line.clone()) }
+        out.push(Step { what: "~ table ${t.name} starts again, without its rows", sql: std.text.join(sql, "\n") })
+        return
+    }
+    if again {
+        out.push(Step { what: std.text.join(lines, "\n"), sql: std.text.join(make_again(before, t, answers), "\n") })
+        return
+    }
+    for i in before.indexes {
+        if !t.indexes.contains(i) { out.push(Step { what: "- index ${i.name}", sql: "DROP INDEX ${quoted(i.name)};" }) }
+    }
+    for c in before.columns {
+        if t.find(c.name).is_none() {
+            out.push(Step { what: "- ${t.name}.${c.name}, and what is in it", sql: "-- Deletes what is in ${t.name}.${c.name}.\nALTER TABLE ${quoted(t.name)} DROP COLUMN ${quoted(c.name)};" })
+        }
+    }
+    for c in t.columns {
+        if before.find(c.name).is_none() { out.push(Step { what: "+ ${t.name}.${c.name}", sql: "ALTER TABLE ${quoted(t.name)} ADD COLUMN ${column_sql(c)};" }) }
+    }
+    for i in t.indexes {
+        if !before.indexes.contains(i) { out.push(Step { what: "+ index ${i.name}", sql: create_index(t.name, i) }) }
+    }
+}
+
+/// What SQLite takes in `ADD COLUMN`: something that is the same for every row there is.
+priv fn can_add(c: TableColumn) -> bool {
+    if c.key || c.default.starts_with("(") { return false }
+    if c.references.is_some() { return c.optional && c.default.is_empty() }
+    c.optional || !c.default.is_empty()
+}
+
+priv fn differences(was: TableColumn, c: TableColumn) -> Vec<str> {
+    let out: Vec<str> = []
+    if was.stored != c.stored { out.push("is ${c.stored} now, not ${was.stored}") }
+    if was.optional != c.optional { out.push(if c.optional { "can be empty now" } else { "can't be empty any more" }) }
+    if was.key != c.key { out.push(if c.key { "is the key now" } else { "isn't the key any more" }) }
+    if was.default != c.default { out.push(if c.default.is_empty() { "has no default any more" } else { "has the default ${c.default} now" }) }
+    if was.references != c.references {
+        out.push(match c.references {
+            .Some(there) => {
+                let then = if there.on_delete.is_empty() { "" } else { " (on delete: ${there.on_delete})" }
+                "points at ${there.table}.${there.column} now$then"
+            }
+            .None => "points at nothing any more"
+        })
+    }
+    out
+}
+
+/// Makes `t` next to the old table, copies the rows, and puts it in its place.
+priv fn make_again(before: Table, t: Table, answers: Answers) -> Vec<str> {
+    let into: Vec<str> = []
+    let from: Vec<str> = []
+    let out: Vec<str> = ["-- SQLite can't change this in place, so the table is made again and its rows are copied."]
+    for c in before.columns {
+        if t.find(c.name).is_none() { out.push("-- Deletes what is in ${t.name}.${c.name}.") }
+    }
+    for c in t.columns {
+        let value = answers.to("value ${t.name}.${c.name}") ?? c.default
+        match before.find(c.name) {
+            .Some(was) => {
+                if was.stored != c.stored { out.push("-- Look at ${t.name}.${c.name}: it was ${was.stored}, and what doesn't fit in ${c.stored} is copied as it is.") }
+                into.push(quoted(c.name))
+                from.push(if was.optional && !c.optional { "COALESCE(${quoted(c.name)}, $value)" } else { quoted(c.name) })
+            }
+            .None => {
+                // Left out, it gets its default, its number, or nothing.
+                if answers.to("value ${t.name}.${c.name}").is_some() {
+                    into.push(quoted(c.name))
+                    from.push(value)
+                }
+            }
+        }
+    }
+    let beside = "normie_new_${t.name}"
+    let made = create(t, beside)
+    out.push(made[0].clone())
+    out.push("INSERT INTO ${quoted(beside)} (${std.text.join(into, ", ")}) SELECT ${std.text.join(from, ", ")} FROM ${quoted(t.name)};")
+    out.push("DROP TABLE ${quoted(t.name)};")
+    out.push("ALTER TABLE ${quoted(beside)} RENAME TO ${quoted(t.name)};")
+    for i in t.indexes { out.push(create_index(t.name, i)) }
+    out
+}
+
+/// The table under the name `called`, and then its indexes.
+priv fn create(t: Table, called: str) -> Vec<str> {
+    let lines: Vec<str> = ["    ${column_sql(c)}" for c in t.columns]
+    let out: Vec<str> = ["CREATE TABLE ${quoted(called)} (\n${std.text.join(lines, ",\n")}\n);"]
+    for i in t.indexes { out.push(create_index(called, i)) }
+    out
+}
+priv fn create_index(table: str, i: Index) -> str {
+    let names: Vec<str> = [quoted(c) for c in i.columns]
+    "CREATE ${if i.unique { "UNIQUE " } else { "" }}INDEX ${quoted(i.name)} ON ${quoted(table)}(${std.text.join(names, ", ")});"
+}
+priv fn column_sql(c: TableColumn) -> str {
+    let out = "${quoted(c.name)} ${c.stored}"
+    // `INTEGER PRIMARY KEY`, exactly, is what makes SQLite number the rows.
+    if !c.optional && !(c.key && c.stored == "INTEGER") { out.push(" NOT NULL") }
+    if c.key { out.push(" PRIMARY KEY") }
+    if !c.default.is_empty() { out.push(" DEFAULT ${c.default}") }
+    if c.references is .Some(there) {
+        out.push(" REFERENCES ${quoted(there.table)}(${quoted(there.column)})")
+        if there.on_delete == "cascade" { out.push(" ON DELETE CASCADE") }
+        if there.on_delete == "set null" { out.push(" ON DELETE SET NULL") }
+    }
+    out
+}
+/// The names of tables and columns have no quotes in them: the derive sees to that.
+priv fn quoted(name: str) -> str { "\"$name\"" }

@@ -76,6 +76,7 @@ priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
     let new_model = std.meta.declared_use(s, "normie.internal.model")?
     let new_column = std.meta.declared_use(s, "normie.internal.column")?
     let foreign = std.meta.declared_use(s, "normie.internal.foreign")?
+    let details = std.meta.declared_use(s, "normie.internal.details")?
     let typed_column = std.meta.declared_use(s, "normie.internal.typed_column")?
     let column_part = std.meta.declared_use(s, "normie.internal.column_part")?
     let new_plan = std.meta.declared_use(s, "normie.internal.plan")?
@@ -108,6 +109,7 @@ priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
         let column = std.meta.attr_str(f.attrs, "column", f.name)?
         let name = std.meta.attr_str(f.attrs, "name", "")?
         let back = std.meta.attr_str(f.attrs, "back", "")?
+        let on_delete = std.meta.attr_str(f.attrs, "on_delete", "")?
         check_ident(f.name, column)?
         if !used.insert("column $column") { fail refused(f.name, "another field is the column $column already") }
         let is_key = f.name == key_field
@@ -124,18 +126,27 @@ priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
             if name.is_empty() { name = if f.name.ends_with("_id") { f.name[0..f.name.len() - 3].clone() } else { f.name.clone() } }
             if !used.insert("name $name") { fail refused(f.name, "another foreign key is called $name already: give this one a name") }
             if !back.is_empty() && !used.insert("back $there $back") { fail refused(f.name, "$there already has $back from another foreign key: give this one its own back") }
-            made = quote { $foreign($made, $there, $there_column, $name, $back) }
-        } else if !name.is_empty() || !back.is_empty() {
-            fail refused(f.name, "name and back are for foreign keys: add references")
+            if !(on_delete is "" | "cascade" | "set null") { fail refused(f.name, "on_delete is \"cascade\" or \"set null\"") }
+            if on_delete == "set null" && !optional { fail refused(f.name, "it can't be set to null: make it an Option") }
+            made = quote { $foreign($made, $there, $there_column, $name, $back, $on_delete) }
+        } else if !name.is_empty() || !back.is_empty() || !on_delete.is_empty() {
+            fail refused(f.name, "name, back and on_delete are for foreign keys: add references")
         }
-        columns.push(made)
 
-        let by_database = !std.meta.attr_str(f.attrs, "default", "")?.is_empty()
+        let sql_default = std.meta.attr_str(f.attrs, "default", "")?
+        let by_database = !sql_default.is_empty()
         let own_key = std.meta.attr_bool(f.attrs, "given")?
         if own_key && !is_key { fail refused(f.name, "given is for the key") }
         if is_key && !own_key && references.is_empty() && is_whole(s, inner) { by_database = true }
         let plain = plain_default(f)?
         if by_database && plain.is_some() { fail refused(f.name, "it has two defaults: keep one") }
+        let default = if plain is .Some(lit) { literal_sql(f.name, lit)? } else if sql_default.is_empty() { "" } else { "($sql_default)" }
+        let stored = std.meta.attr_str(f.attrs, "stored", "")?
+        let index = std.meta.attr_bool(f.attrs, "index")?
+        let unique_with = other_columns(s, f)?
+        if index || !default.is_empty() || !stored.is_empty() || !unique_with.is_empty() { made = quote { $details($made, $default, $stored, $index, $unique_with) } }
+        columns.push(made)
+
         // What `create` may leave out has a default in `New`.
         let new_type = if by_database { std.meta.push_ty(mut b, .Named { def: option_def, args: [inner] }) } else { f.ty }
         let new_default: Option<std.meta.Expr> = if plain is .Some(lit) {
@@ -153,12 +164,13 @@ priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
 
     let target = s.target
     let short = std.meta.def_info(s, target).name.clone()
+    let path = std.meta.def_info(s, target).path.clone()
     let self_type = std.meta.push_ty(mut b, .Named { def: target, args: [] })
     let model_type = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "normie.ModelInfo")?, args: [] })
     let handles_type = std.meta.push_ty(mut b, .Emitted { item: 0 })
     let handles_def = std.meta.emitted_def(0)
     let plan_type = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "normie.Plan")?, args: [] })
-    let model: std.meta.Expr = quote { $new_model($key, [..$columns]) }
+    let model: std.meta.Expr = quote { $new_model($path, $key, [..$columns]) }
     let new_row_type = std.meta.push_ty(mut b, .Emitted { item: 1 })
     let create_type = std.meta.push_ty(mut b, .Named { def: create_def, args: [self_type] })
     std.meta.items(b, [
@@ -192,6 +204,44 @@ priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
 priv fn is_whole(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
     let .Scalar { kind } = std.meta.ty_node(s, ty) else { return false }
     !(kind is .Bool | .F16 | .F32 | .F64)
+}
+
+/// The columns of the fields in `unique_with`, with commas.
+priv fn other_columns(s: std.meta.Schema, f: std.meta.Field) -> str fails { std.meta.Refused } {
+    let names = std.meta.attr_str(f.attrs, "unique_with", "")?
+    let out: Vec<str> = []
+    if names.is_empty() { return "" }
+    for part in names.split(",") {
+        let name = part.trim().clone()
+        let column = ""
+        for other in s.fields() {
+            if other.name == name && name != f.name { column = std.meta.attr_str(other.attrs, "column", other.name)? }
+        }
+        if column.is_empty() { fail refused(f.name, "unique_with names other fields, and there is no $name") }
+        out.push(column)
+    }
+    std.text.join(out, ",")
+}
+
+/// A plain default as SQL.
+priv fn literal_sql(field: str, lit: std.meta.Literal) -> str fails { std.meta.Refused } {
+    match lit {
+        .Bool { value } => if value { "TRUE" } else { "FALSE" }
+        .Str { value } => "'${value.replace("'", "''")}'"
+        .U8 { value } => "$value"
+        .U16 { value } => "$value"
+        .U32 { value } => "$value"
+        .U64 { value } => "$value"
+        .I8 { value } => "$value"
+        .I16 { value } => "$value"
+        .I32 { value } => "$value"
+        .I64 { value } => "$value"
+        .Int { high, low } => if high < 0 { "-${std.u64.MAX - low + 1}" } else { "$low" }
+        .F64 { bits } => "${std.f64.from_bits(bits)}"
+        .Float { bits } => "${std.f64.from_bits(bits)}"
+        .F32 { bits } => "${std.f32.from_bits(bits).to_f64()}"
+        _ => fail refused(field, "only a number, text, true or false can be a default here")
+    }
 }
 
 /// The value after `=` in a model's field.

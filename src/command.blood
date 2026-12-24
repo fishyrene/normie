@@ -1,0 +1,213 @@
+/// The command that writes migrations.
+namespace normie
+
+/// Writes a migration when the program was started with `migration`, and returns the status to exit
+/// with. Otherwise it does nothing and returns `None`. It goes first in `main`:
+///
+/// ```blood
+/// if normie.migration_command([User.model(), Post.model()], "migrations") is .Some(status) { return status }
+/// ```
+///
+/// Then `blood run blog.main -- migration add tags` compares the models with the tables they were the
+/// last time, asks what it can't know, and writes the difference to the folder. `add tags` is the name,
+/// and normie makes one up when there is none. The folder counts from where you run it.
+///
+/// The folder has a file for each migration, `all.blood` with the list for `normie.migrate`, and
+/// `schema.json` with the tables as they are now. All of it belongs in Git.
+pub fn migration_command(models: [ModelInfo], folder: str) -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() || args[0] != "migration" { return .None }
+    .Some(try {
+        write_migration(models, folder, std.text.join(args.slice(1, args.len()), " "))?
+        0
+    } catch {
+        Halt { why } => {
+            std.sys.Stdio.eprintln(why)
+            1
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("Can't read or write $path.")
+            1
+        }
+    })
+}
+
+/// Why no migration was written.
+priv struct Halt { why: str }
+
+/// The files that the folder has already.
+priv struct Folder {
+    path: str,
+    /// The names of the migrations, in their order.
+    files: Vec<str>,
+    last: u64,
+    saved: Schema,
+}
+
+priv fn write_migration(models: [ModelInfo], path: str, name: str) needs { std.sys.Fs, std.sys.Stdio } fails { Halt, std.sys.IoError } {
+    if models.is_empty() { fail Halt { why: "There are no models to look at." } }
+    let new = schema_of(models) catch { Unfit { why } => fail Halt { why: "Nothing was written, as these models can't be tables:\n  ${std.text.join(why, "\n  ")}" } }
+    let folder = read_folder(path)?
+    let answers = ask_all(folder.saved, new)?
+    let steps = sqlite_steps(folder.saved, new, answers)
+    if steps.is_empty() {
+        std.sys.Stdio.eprintln("Nothing to do: the tables are like the models already.")
+        return
+    }
+    let title = if !name.is_empty() { name.replace("\n", " ").replace("\r", " ").replace("\"", "'") } else if folder.files.is_empty() { "start" } else { title_of(steps) }
+    let version = folder.last + 1
+    let home = namespace_of(models[0].path)
+    let file = "${number(version)}_${file_name(title)}.blood"
+    let files = folder.files.clone()
+    files.push(file.clone())
+
+    std.sys.Fs.make_dir_all(path)?
+    std.sys.write_text("$path/$file", migration_file(home, version, title, steps))?
+    std.sys.write_text("$path/all.blood", list_file(home, files))?
+    std.sys.write_text("$path/schema.json", "${schema_text(new)}\n")?
+
+    for s in steps {
+        for line in s.what.lines() { std.sys.Stdio.eprintln("  $line") }
+    }
+    std.sys.Stdio.eprintln("\nWrote $path/$file. Read it before you use it: normie.migrate(MIGRATIONS) runs it, and after that it can't change any more.")
+}
+
+priv fn read_folder(path: str) -> Folder needs { std.sys.Fs } fails { Halt, std.sys.IoError } {
+    let files: Vec<str> = []
+    if std.sys.Fs.exists(path)? {
+        for e in std.sys.Fs.list(path)? {
+            if number_of(e.name).is_some() { files.push(e.name.clone()) }
+        }
+    }
+    files.sort()
+    let last: u64 = 0
+    for f in files {
+        let n = number_of(f) ?? 0
+        if n == last { fail Halt { why: "$path has two migrations with the number $n. Two branches may each have added one: number one of them again, in its name and inside, and then run this again." } }
+        last = n
+    }
+    let place = "$path/schema.json"
+    if !std.sys.Fs.exists(place)? {
+        if !files.is_empty() { fail Halt { why: "$path has migrations, but no schema.json to compare the models with. Get it back from Git." } }
+        return Folder { path: path.clone(), files, last, saved: Schema.empty() }
+    }
+    let text = std.sys.Fs.read_text(place) catch {
+        std.Malformed { .. } => fail Halt { why: "$place isn't text." }
+        std.sys.IoError { kind, path: at } => fail std.sys.IoError { kind, path: at }
+    }
+    let saved = std.json.decode<Schema>(text) catch { std.json.Bad { .. } => fail Halt { why: "Can't read $place. If two branches changed it, take one side, and then run this again." } }
+    if saved.version != SCHEMA_VERSION { fail Halt { why: "$place is from another version of normie." } }
+    Folder { path: path.clone(), files, last, saved }
+}
+
+/// `12` for `0012_add_tags.blood`.
+priv fn number_of(file: str) -> Option<u64> {
+    let line: u8 = '_'
+    if !file.ends_with(".blood") || file.len() < 6 || file.byte(4) != line { return .None }
+    for i in 0u64..4 { if !std.text.is_ascii_digit(file.byte(i)) { return .None } }
+    (try std.num.parse_u64(file[0..4])).ok()
+}
+priv fn number(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for _ in digits.len()..4 { out.push("0") }
+    out.push(digits)
+    out
+}
+
+priv fn ask_all(old: Schema, new: Schema) -> Answers needs { std.sys.Stdio } fails { Halt } {
+    let answers = Answers.new()
+    let typed = Typed { text: "", at: 0 }
+    while next_question(old, new, answers) is .Some(q) {
+        std.sys.Stdio.eprintln(q.text)
+        let answer = if q.choices.is_empty() { ask_sql(mut typed)? } else { ask_name(q.choices, mut typed)? }
+        answers.known.insert(q.key.clone(), answer)
+        std.sys.Stdio.eprintln("")
+    }
+    answers
+}
+priv fn ask_name(names: Vec<str>, mut typed: Typed) -> str needs { std.sys.Stdio } fails { Halt } {
+    std.sys.Stdio.eprintln("  1  No, it's new. The old one goes, with what is in it")
+    for i in 0..names.len() { std.sys.Stdio.eprintln("  ${i + 2}  Yes, it was ${names[i]}") }
+    loop {
+        let line = typed.line()?
+        let n = std.num.parse_u64(line) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        if n == 1 { return "" }
+        if n >= 2 && n - 2 < names.len() { return names[n - 2].clone() }
+        std.sys.Stdio.eprintln("Type a number from 1 to ${names.len() + 1}.")
+    }
+}
+priv fn ask_sql(mut typed: Typed) -> str needs { std.sys.Stdio } fails { Halt } {
+    std.sys.Stdio.eprintln("  Type it as SQL, such as 0, '' or lower(title)")
+    loop {
+        let line = typed.line()?
+        if !line.is_empty() { return line }
+        std.sys.Stdio.eprintln("It can't stay empty. For empty text, type ''.")
+    }
+}
+
+/// What came in from the terminal and wasn't read yet: one read may bring several lines.
+priv struct Typed { text: str, at: u64 }
+
+priv fn Typed.line(mut t: Typed) -> str needs { std.sys.Stdio } fails { Halt } {
+    let quit = Halt { why: "Nothing was written, as there is a question without an answer. Run it in a terminal." }
+    loop {
+        if (try t.text.find_from("\n", t.at)).ok() is .Some(end) {
+            let line = t.text[t.at..end].trim().clone()
+            t.at = end + 1
+            return line
+        }
+        let more = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut more) catch { std.sys.IoError { .. } => fail quit }
+        if n == 0 { fail quit }
+        t.text.push(more.to_str() catch { std.Malformed { .. } => fail quit })
+    }
+}
+
+/// `blog` for `blog.User`.
+priv fn namespace_of(path: str) -> str {
+    let dot: u8 = '.'
+    let end: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == dot { end = i } }
+    path[0..end].clone()
+}
+
+/// `add posts.slug`, and that there is more when there is.
+priv fn title_of(steps: Vec<Step>) -> str {
+    let lines = steps[0].what.lines()
+    let first = lines[0]
+    let verb = if first.starts_with("+") { "add" } else if first.starts_with("-") { "remove" } else { "change" }
+    // `+ posts.slug`, `- table tags, and every row in it`, `~ posts.title is called headline now`
+    let what = first[2..first.len()].clone()
+    if what.starts_with("table ") || what.starts_with("index ") { what = what[6..what.len()].clone() }
+    let end = std.num.min((try what.find(" ")).ok() ?? what.len(), (try what.find(",")).ok() ?? what.len())
+    "$verb ${what[0..end]}${if steps.len() > 1 || lines.len() > 1 { " and more" } else { "" }}"
+}
+/// `add_posts_slug`
+priv fn file_name(title: str) -> str {
+    let low = std.text.ascii_lower_str(title)
+    let out = ""
+    for i in 0..low.len() {
+        if out.len() >= 40 { break }
+        let b = low.byte(i)
+        if std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) { out.push(low[i..i + 1]) } else if !out.is_empty() && !out.ends_with("_") { out.push("_") }
+    }
+    while out.ends_with("_") { out = out[0..out.len() - 1].clone() }
+    if out.is_empty() { "change" } else { out }
+}
+
+priv fn migration_file(home: str, version: u64, title: str, steps: Vec<Step>) -> str {
+    let up = std.text.join([s.sql.clone() for s in steps], "\n\n")
+    "/// Written by normie. Change what you like until it ran somewhere that matters.\nnamespace $home\n\nconst M${number(version)}: normie.Migration = normie.Migration { version: $version, name: \"${escaped(title)}\", up: \"\"\"\n${escaped(up)}\n\"\"\" }\n"
+}
+priv fn list_file(home: str, files: Vec<str>) -> str {
+    let names: Vec<str> = ["M${f[0..4]}" for f in files]
+    "/// Written by normie, for `normie.migrate(MIGRATIONS)`.\nnamespace $home\n\nconst MIGRATIONS: [normie.Migration; ${files.len()}] = [${std.text.join(names, ", ")}]\n"
+}
+/// For inside a string of Blood.
+priv fn escaped(text: str) -> str { text.replace("\\", "\\\\").replace("$$", "$$$$").replace("\"\"\"", "\\\"\\\"\\\"") }
+
+priv fn schema_text(s: Schema) -> str {
+    let text = std.json.encode(s)
+    std.json.format_pretty(text) catch { std.json.Bad { .. } => text }
+}

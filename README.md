@@ -2,7 +2,22 @@
 
 An ORM for [Blood](https://github.com/anomalyco/blood), somewhere between Drizzle and Prisma: tables are structs, and so is everything you read from them and write to them. It runs on Blood's own `sql` package.
 
-Made with Blood 0.0.21. It reads and writes so far; migrations come next.
+Made with Blood 0.0.21, for SQLite so far.
+
+## Adding it
+
+In `package.blood`, and then `blood pkg lock`:
+
+```blood
+deps: [
+    Dep { name: "normie", source: .Git { url: "https://github.com/fishyrene/normie", branch: "main" }, caps: [.Clock, .Env, .Fs, .Stdio] }
+    Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+]
+grants: [Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }]
+```
+
+normie itself touches files and the terminal only in the command that writes [migrations](#migrations).
 
 ## Tables
 
@@ -32,15 +47,56 @@ struct Post {
 | `column: "viewCount"` | The column's name, when it isn't the field's |
 | `key: true` | The primary key, when it isn't the field called `id` |
 | `unique: true` | No two rows share this value |
+| `unique_with: "guild_id"` | No two rows share this value and that of the other field. For more fields: `"guild_id, name"` |
+| `index: true` | Finding and sorting by it is fast. Keys, foreign keys and unique columns have that already |
 | `given: true` | You always give this key yourself, such as an id from Discord. Otherwise the database picks a whole number when you leave it out |
 | `default: "CURRENT_TIMESTAMP"` | What the database puts in when you leave the column out, as SQL. A plain value goes on the field: `views: i64 = 0` |
 | `references: "users.id"` | A foreign key: the other table and its key |
 | `name: "author"` | What to call the row it points at. `author_id` is `author` by itself |
 | `back: "posts"` | What the other table calls the rows that point at it |
+| `on_delete: "cascade"` | Deleting the row it points at deletes this one too. `"set null"` empties the column instead. Without either, a row that something points at can't be deleted |
+| `stored: "TEXT"` | The column's type in the database, for a type normie doesn't know |
 
-An `Option` is a column that can be `NULL`. A type of your own works once it has `sql.FromVal` and `sql.ToVal`.
+An `Option` is a column that can be `NULL`. A type of your own works once it has `sql.FromVal` and `sql.ToVal`, and says how it is `stored`.
 
-normie doesn't create the tables yet. Use `sql.migrate`, as [the example](examples/blog/models.blood) does.
+## Migrations
+
+normie writes the SQL that makes and changes your tables, you read it, and your program runs it.
+
+Start `main` with this line. It has all of your models, and a folder for the files, counted from where you run it:
+
+```blood
+if normie.migration_command([User.model(), Post.model()], "src/migrations") is .Some(status) { return status }
+```
+
+Now this writes `src/migrations/0001_start.blood`:
+
+```sh
+blood run app.main -- migration
+```
+
+Next to it is `MIGRATIONS`, the list of all of them. Give it to `normie.migrate` where you open the database:
+
+```blood
+let _ = normie.migrate(MIGRATIONS)?
+```
+
+It runs what didn't run before, all of it or nothing, so call it each time the program starts.
+
+After a change in the models, run the command again. You can give the migration a name: `-- migration add slugs`. It asks what it can't know:
+
+```
+posts.headline is new. Did it have another name before?
+  1  No, it's new. The old one goes, with what is in it
+  2  Yes, it was title
+```
+
+- Read what it wrote. Where something gets deleted, a comment says so.
+- You can change the SQL until it ran somewhere that matters. A migration that changed after it ran fails with `MigrationMismatch`.
+- Keep the whole folder in Git, `schema.json` too: that is what the models are compared with. To take back the last migration, restore the folder and run the command again.
+- For a migration of your own, add a file like the others, and list it in `all.blood`.
+- Use `normie.migrate` and not `sql.migrate`. SQLite can't change most things about a column, so the table is made again and its rows are copied. With `sql.migrate`, rows of other tables that point at it would be deleted on the way.
+- normie can't take over tables that something else made yet.
 
 ## Reading
 
@@ -164,7 +220,7 @@ let purse = Purse.create(Purse.New { user_id: user, coins: 100 }).or_update(c.us
 let tag = Tag.create(Tag.New { guild_id, name: "rules" }).unless_taken(Tag.c().guild_id.with(Tag.c().name)).run()?
 ```
 
-The columns you name need a `UNIQUE` in the database, or to be the key. Several that are unique together go in one with `with`. Without either of these, a row that is there already makes `create` fail with `UniqueViolation`.
+The columns you name have to be `unique`, or the key. Those that are `unique_with` each other go together with `with`. Without either of these, a row that is there already makes `create` fail with `UniqueViolation`.
 
 ### Together
 
@@ -180,14 +236,12 @@ sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
 ## Good to know
 
 - A `find` is one query, and one more for each relation in the shape. A relation takes another query for every 4000 different keys.
-- Put an index on your foreign keys. Without one, each of those queries reads the whole table.
 - They are separate queries, so another writer can get in between. Where that matters, use a transaction.
 - Related rows come in the order of their keys, all of them. A shape can't filter, sort or limit its relations yet.
 - A shape can't contain itself. For a tree, write a shape for each level.
 - Keys of more than one column aren't supported.
 - `Usage` means that a write makes no sense: nothing to `set`, a column set twice or from another table, or an empty filter.
 - SQLite turns a sum that doesn't fit in an `i64` into an `f64`. Where numbers may get that far, filter with `le`.
-- Only SQLite has been tried so far.
 
 ## Working on it
 
@@ -196,4 +250,5 @@ blood test
 blood check
 blood lint
 blood run blog.main
+blood run blog.main -- migration
 ```

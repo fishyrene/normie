@@ -1,0 +1,146 @@
+{
+  "version": 1,
+  "tables": [
+    {
+      "name": "users",
+      "columns": [
+        {
+          "name": "id",
+          "stored": "INTEGER",
+          "optional": false,
+          "key": true,
+          "default": "",
+          "references": null
+        },
+        {
+          "name": "name",
+          "stored": "TEXT",
+          "optional": false,
+          "key": false,
+          "default": "",
+          "references": null
+        },
+        {
+          "name": "bio",
+          "stored": "TEXT",
+          "optional": true,
+          "key": false,
+          "default": "",
+          "references": null
+        }
+      ],
+      "indexes": []
+    },
+    {
+      "name": "posts",
+      "columns": [
+        {
+          "name": "id",
+          "stored": "INTEGER",
+          "optional": false,
+          "key": true,
+          "default": "",
+          "references": null
+        },
+        {
+          "name": "author_id",
+          "stored": "INTEGER",
+          "optional": false,
+          "key": false,
+          "default": "",
+          "references": {
+            "table": "users",
+            "column": "id",
+            "on_delete": ""
+          }
+        },
+        {
+          "name": "title",
+          "stored": "TEXT",
+          "optional": false,
+          "key": false,
+          "default": "",
+          "references": null
+        },
+        {
+          "name": "views",
+          "stored": "INTEGER",
+          "optional": false,
+          "key": false,
+          "default": "0",
+          "references": null
+        }
+      ],
+      "indexes": [
+        {
+          "name": "posts_author_id_index",
+          "columns": [
+            "author_id"
+          ],
+          "unique": false
+        }
+      ]
+    },
+    {
+      "name": "comments",
+      "columns": [
+        {
+          "name": "id",
+          "stored": "INTEGER",
+          "optional": false,
+          "key": true,
+          "default": "",
+          "references": null
+        },
+        {
+          "name": "post_id",
+          "stored": "INTEGER",
+          "optional": false,
+          "key": false,
+          "default": "",
+          "references": {
+            "table": "posts",
+            "column": "id",
+            "on_delete": ""
+          }
+        },
+        {
+          "name": "author_id",
+          "stored": "INTEGER",
+          "optional": false,
+          "key": false,
+          "default": "",
+          "references": {
+            "table": "users",
+            "column": "id",
+            "on_delete": ""
+          }
+        },
+        {
+          "name": "body",
+          "stored": "TEXT",
+          "optional": false,
+          "key": false,
+          "default": "",
+          "references": null
+        }
+      ],
+      "indexes": [
+        {
+          "name": "comments_post_id_index",
+          "columns": [
+            "post_id"
+          ],
+          "unique": false
+        },
+        {
+          "name": "comments_author_id_index",
+          "columns": [
+            "author_id"
+          ],
+          "unique": false
+        }
+      ]
+    }
+  ]
+}

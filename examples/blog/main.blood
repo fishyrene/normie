@@ -1,4 +1,5 @@
-/// Prints a small blog: `blood run blog.main`.
+/// Prints a small blog: `blood run blog.main`. After a change in `models.blood`,
+/// `blood run blog.main -- migration` writes the migration for it.
 namespace blog
 
 /// What the front page shows of a post.
@@ -45,8 +46,24 @@ fn remove(post_id: i64) -> Post needs { sql.Db } fails { sql.Error } {
     } }?
 }
 
+/// Makes the tables, and puts something to read in them the first time.
+fn open_blog() needs { sql.Db } fails { sql.Error } {
+    let _ = normie.migrate(MIGRATIONS)?
+    if normie.find<User>().count()? > 0 { return }
+    let ada = User.create(User.New { name: "Ada", bio: .Some("Writes about engines") }).run()?.id
+    let bob = User.create(User.New { name: "Bob" }).run()?.id
+    let hello = Post.create(Post.New { author_id: ada, title: "Hello, Blood", views: 12 }).run()?.id
+    let engines = Post.create(Post.New { author_id: ada, title: "Engines that count", views: 40 }).run()?.id
+    let _ = Post.create(Post.New { author_id: bob, title: "A quiet week", views: 3 }).run()?
+    let _ = normie.create_many([
+        Comment.New { post_id: hello, author_id: bob, body: "Welcome!" },
+        Comment.New { post_id: engines, author_id: bob, body: "How many cogs?" },
+        Comment.New { post_id: engines, author_id: ada, body: "All of them." },
+    ])?
+}
+
 fn blog_text() -> str needs { sql.Db } fails { sql.Error } {
-    let _ = sql.migrate(MIGRATIONS)?
+    open_blog()?
     let post = publish(2, "Tea and Blood")?
     for _ in 0..15 { visit(post.id)? }
     let out = "Removed: ${remove(3)?.title}\n"
@@ -60,6 +77,7 @@ fn blog_text() -> str needs { sql.Db } fails { sql.Error } {
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
+        if normie.migration_command(models(), "examples/blog/migrations") is .Some(status) { return status }
         let text = try { provide { sql.sqlite.Memory } { blog_text()? } } catch { e => {
             std.sys.Stdio.eprintln("The blog broke: $e")
             return 1

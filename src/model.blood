@@ -23,11 +23,22 @@ pub struct ColumnInfo {
     pub name: str,
     /// What shapes of the other model call the rows that point at them.
     pub back: str,
+    /// What deleting the row it points at does: `cascade`, `set null`, or nothing.
+    pub on_delete: str,
+    /// What the database puts in by itself, as SQL.
+    pub default: str,
+    /// Its type in the database, when it isn't the usual one.
+    pub stored: str,
+    pub index: bool,
+    /// The columns that it is unique together with.
+    pub unique_with: Vec<str>,
 }
 
 /// A table, as data.
 @derive(Eq, Show)
 pub struct ModelInfo {
+    /// The struct, as `shop.Purse`.
+    pub path: str,
     pub table: str,
     pub key: KeyInfo,
     pub columns: Vec<ColumnInfo>,
@@ -48,9 +59,16 @@ pub fn ModelInfo.find(m: ModelInfo, field: str) -> Option<ColumnInfo> {
 ///   Discord. Otherwise the database picks one when it is left out.
 /// - `default`: what the database puts in a column that is left out, as SQL: `"CURRENT_TIMESTAMP"`.
 ///   A plain value goes on the field itself: `views: i64 = 0`.
+/// - `unique_with`: other fields that are unique together with this one: `"guild_id"`, or several as
+///   `"guild_id, name"`.
+/// - `index: true`: makes finding and sorting by it fast. Keys, foreign keys and unique columns have
+///   that already.
+/// - `stored`: the column's type in the database, for a type normie doesn't know: `"TEXT"`.
 /// - `references`: the table and column that a foreign key points at, as `"users.id"`.
 /// - `name`: what to call the row a foreign key points at. `author_id` is `author` by itself.
 /// - `back`: what the other model calls the rows that point at it.
+/// - `on_delete`: what deleting the row it points at does to this one: `"cascade"` deletes it too, and
+///   `"set null"` empties the column. Without it, a row that something points at can't be deleted.
 pub struct ModelAttrs {
     pub table: str = "",
     pub column: str = "",
@@ -61,13 +79,17 @@ pub struct ModelAttrs {
     pub references: str = "",
     pub name: str = "",
     pub back: str = "",
+    pub on_delete: str = "",
+    pub unique_with: str = "",
+    pub index: bool = false,
+    pub stored: str = "",
 }
 
 @deriver(derive_model,
     attrs: ModelAttrs,
     outputs: ["default", "struct {T}.Cols", "struct {T}.New", "const {T}NormiePlan", "fn {T}.c", "fn {T}.model", "fn {T}.create", "impl New for {T}.New", "impl Shape for {T}"],
     uses: [Column, Create, New, ModelInfo, Plan, ColumnInfo, Shape, std.Vec, std.Option, normie.internal.typed_column, normie.internal.key, normie.internal.model, normie.internal.column,
-        normie.internal.foreign, normie.internal.column_part, normie.internal.plan, normie.internal.cell, normie.internal.given, normie.internal.given_or_default, normie.Create.of],
+        normie.internal.foreign, normie.internal.details, normie.internal.column_part, normie.internal.plan, normie.internal.cell, normie.internal.given, normie.internal.given_or_default, normie.Create.of],
 )
 /// Makes a struct a table:
 ///
@@ -87,9 +109,14 @@ pub trait Model { fn model() -> ModelInfo }
 
 pub fn normie.internal.key(table: str, column: str, kind: str) -> KeyInfo { KeyInfo { table: table.clone(), column: column.clone(), kind: kind.clone() } }
 pub fn normie.internal.column(field: str, column: str, kind: str, optional: bool, unique: bool) -> ColumnInfo {
-    ColumnInfo { field: field.clone(), column: column.clone(), kind: kind.clone(), optional, unique, references: .None, name: "", back: "" }
+    ColumnInfo { field: field.clone(), column: column.clone(), kind: kind.clone(), optional, unique, references: .None, name: "", back: "", on_delete: "", default: "", stored: "", index: false, unique_with: [] }
 }
-pub fn normie.internal.foreign(move c: ColumnInfo, table: str, column: str, name: str, back: str) -> ColumnInfo {
-    ColumnInfo { references: .Some(KeyInfo { table: table.clone(), column: column.clone(), kind: c.kind.clone() }), name: name.clone(), back: back.clone(), ..c }
+pub fn normie.internal.foreign(move c: ColumnInfo, table: str, column: str, name: str, back: str, on_delete: str) -> ColumnInfo {
+    ColumnInfo { references: .Some(KeyInfo { table: table.clone(), column: column.clone(), kind: c.kind.clone() }), name: name.clone(), back: back.clone(), on_delete: on_delete.clone(), ..c }
 }
-pub fn normie.internal.model(move key: KeyInfo, move columns: Vec<ColumnInfo>) -> ModelInfo { ModelInfo { table: key.table.clone(), key, columns } }
+/// What only the database has to know. `unique_with` is a list with commas.
+pub fn normie.internal.details(move c: ColumnInfo, default: str, stored: str, index: bool, unique_with: str) -> ColumnInfo {
+    let others: Vec<str> = if unique_with.is_empty() { [] } else { unique_with.split(",") }
+    ColumnInfo { default: default.clone(), stored: stored.clone(), index, unique_with: others, ..c }
+}
+pub fn normie.internal.model(path: str, move key: KeyInfo, move columns: Vec<ColumnInfo>) -> ModelInfo { ModelInfo { path: path.clone(), table: key.table.clone(), key, columns } }

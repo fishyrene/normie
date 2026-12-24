@@ -27,11 +27,5 @@ struct Comment {
     body: str
 }
 
-const MIGRATIONS: [sql.Migration; 1] = [sql.Migration { version: 1, name: "blog", up: """
-CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, bio TEXT);
-CREATE TABLE posts(id INTEGER PRIMARY KEY, author_id INTEGER NOT NULL REFERENCES users(id), title TEXT NOT NULL, views INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE comments(id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL REFERENCES posts(id), author_id INTEGER NOT NULL REFERENCES users(id), body TEXT NOT NULL);
-INSERT INTO users VALUES (1, 'Ada', 'Writes about engines'), (2, 'Bob', NULL);
-INSERT INTO posts VALUES (1, 1, 'Hello, Blood', 12), (2, 1, 'Engines that count', 40), (3, 2, 'A quiet week', 3);
-INSERT INTO comments VALUES (1, 1, 2, 'Welcome!'), (2, 2, 2, 'How many cogs?'), (3, 2, 1, 'All of them.');
-""" }]
+/// All of them, for the command that writes migrations.
+fn models() -> Vec<normie.ModelInfo> { [User.model(), Post.model(), Comment.model()] }

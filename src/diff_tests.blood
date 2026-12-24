@@ -1,0 +1,118 @@
+namespace normie
+
+fn text(name: str) -> TableColumn { TableColumn { name: name.clone(), stored: "TEXT", optional: false, key: false, default: "", references: .None } }
+fn number_column(name: str) -> TableColumn { TableColumn { stored: "INTEGER", ..text(name) } }
+fn id() -> TableColumn { TableColumn { key: true, ..number_column("id") } }
+fn maybe(c: TableColumn) -> TableColumn { TableColumn { optional: true, ..c.clone() } }
+fn with_default(c: TableColumn, sql: str) -> TableColumn { TableColumn { default: sql.clone(), ..c.clone() } }
+fn pointing(name: str, table: str, on_delete: str) -> TableColumn { TableColumn { references: .Some(Target { table: table.clone(), column: "id", on_delete: on_delete.clone() }), ..number_column(name) } }
+fn table(name: str, columns: [TableColumn], indexes: [Index]) -> Table { Table { name: name.clone(), columns: [c.clone() for c in columns], indexes: [i.clone() for i in indexes] } }
+fn index(name: str, column: str, unique: bool) -> Index { Index { name: name.clone(), columns: [column.clone()], unique } }
+fn schema(tables: [Table]) -> Schema { Schema { version: SCHEMA_VERSION, tables: [t.clone() for t in tables] } }
+
+/// The keys of all questions, when these are the answers in turn, and what to do then.
+fn plan_with(old: Schema, new: Schema, given: [str]) -> (Vec<str>, Vec<Step>) {
+    let answers = Answers.new()
+    let asked: Vec<str> = []
+    while next_question(old, new, answers) is .Some(q) {
+        if asked.len() == given.len() {
+            asked.push("? ${q.key}")
+            return (asked, [])
+        }
+        answers.known.insert(q.key.clone(), given[asked.len()].clone())
+        asked.push(if q.choices.is_empty() { q.key.clone() } else { "${q.key}: ${std.text.join(q.choices, " ")}" })
+    }
+    (asked, sqlite_steps(old, new, answers))
+}
+fn sql_of(steps: Vec<Step>) -> str { std.text.join([s.sql.clone() for s in steps], "\n") }
+
+test "nothing changed" {
+    let s = schema([table("a", [id(), text("x")], [index("a_x_index", "x", false)])])
+    let (asked, steps) = plan_with(s, s, [])
+    assert asked.is_empty() && steps.is_empty()
+}
+
+test "small changes are made in place" {
+    let old = schema([table("a", [id(), text("x"), text("y")], [index("a_x_index", "x", false), index("a_y_index", "y", false)]), table("b", [id()], [])])
+    let new = schema([table("a", [id(), text("x"), maybe(text("z")), with_default(number_column("n"), "7"), maybe(pointing("c_id", "c", ""))], [index("a_x_unique", "x", true)]), table("c", [id()], [])])
+    let (asked, steps) = plan_with(old, new, ["", "", "", ""])
+    assert asked == ["table c: b", "column a.z: y", "column a.n: y", "column a.c_id: y"]
+    assert sql_of(steps) == """
+-- Deletes every row of b.
+DROP TABLE "b";
+CREATE TABLE "c" (
+    "id" INTEGER PRIMARY KEY
+);
+DROP INDEX "a_x_index";
+DROP INDEX "a_y_index";
+-- Deletes what is in a.y.
+ALTER TABLE "a" DROP COLUMN "y";
+ALTER TABLE "a" ADD COLUMN "z" TEXT;
+ALTER TABLE "a" ADD COLUMN "n" INTEGER NOT NULL DEFAULT 7;
+ALTER TABLE "a" ADD COLUMN "c_id" INTEGER REFERENCES "c"("id");
+CREATE UNIQUE INDEX "a_x_unique" ON "a"("x");
+"""
+}
+
+test "what goes and what comes may be the same" {
+    let old = schema([table("posts", [id(), text("title"), text("body")], [index("posts_title_index", "title", false)]), table("notes", [id(), pointing("post_id", "posts", "")], [])])
+    let new = schema([table("articles", [id(), text("headline"), text("body")], [index("articles_headline_index", "headline", false)]), table("notes", [id(), pointing("article_id", "articles", "")], [])])
+    let (asked, steps) = plan_with(old, new, ["posts", "title", "post_id"])
+    assert asked == ["table articles: posts", "column articles.headline: title", "column notes.article_id: post_id"]
+    // The foreign key follows by itself.
+    assert sql_of(steps) == """
+ALTER TABLE "posts" RENAME TO "articles";
+ALTER TABLE "articles" RENAME COLUMN "title" TO "headline";
+ALTER TABLE "notes" RENAME COLUMN "post_id" TO "article_id";
+DROP INDEX "posts_title_index";
+CREATE INDEX "articles_headline_index" ON "articles"("headline");
+"""
+    // A name is taken once, and without names left there is nothing to ask.
+    let two = schema([table("a", [id(), text("p"), text("q")], [])])
+    let others = schema([table("a", [id(), text("r"), text("s"), maybe(text("t"))], [])])
+    let (asked, _) = plan_with(two, others, ["q", "p"])
+    assert asked == ["column a.r: p q", "column a.s: p"]
+    // The other answer to the same question.
+    let (asked, steps) = plan_with(old, new, ["", ""])
+    assert asked == ["table articles: posts", "column notes.article_id: post_id", "? value notes.article_id"] && steps.is_empty()
+}
+
+test "what SQLite can't change means a new table" {
+    let old = schema([table("a", [id(), maybe(text("x")), number_column("n"), text("gone"), maybe(text("free"))], [])])
+    let new = schema([table("a", [id(), text("x"), TableColumn { stored: "REAL", ..text("n") }, with_default(text("since"), "(CURRENT_TIMESTAMP)"), text("must"), maybe(text("free"))], [index("a_x_index", "x", false)])])
+    let (asked, steps) = plan_with(old, new, ["", "gone", "'none'"])
+    assert asked == ["column a.since: gone", "column a.must: gone", "value a.x"]
+    assert steps.len() == 2 && steps[1].what == "~ a.x can't be empty any more\n~ a.n is REAL now, not INTEGER\n+ a.since"
+    assert sql_of(steps) == """
+ALTER TABLE "a" RENAME COLUMN "gone" TO "must";
+-- SQLite can't change this in place, so the table is made again and its rows are copied.
+-- Look at a.n: it was INTEGER, and what doesn't fit in REAL is copied as it is.
+CREATE TABLE "normie_new_a" (
+    "id" INTEGER PRIMARY KEY,
+    "x" TEXT NOT NULL,
+    "n" REAL NOT NULL,
+    "since" TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+    "must" TEXT NOT NULL,
+    "free" TEXT
+);
+INSERT INTO "normie_new_a" ("id", "x", "n", "must", "free") SELECT "id", COALESCE("x", 'none'), "n", "must", "free" FROM "a";
+DROP TABLE "a";
+ALTER TABLE "normie_new_a" RENAME TO "a";
+CREATE INDEX "a_x_index" ON "a"("x");
+"""
+}
+
+test "a table that keeps nothing starts again, and asks for no values" {
+    let old = schema([table("a", [id(), text("x")], [])])
+    let new = schema([table("a", [TableColumn { key: true, ..text("name") }, text("y")], [])])
+    let (asked, steps) = plan_with(old, new, ["", ""])
+    assert asked == ["column a.name: id x", "column a.y: id x"]
+    assert sql_of(steps) == """
+-- Nothing in a stays, so this deletes every row of it.
+DROP TABLE "a";
+CREATE TABLE "a" (
+    "name" TEXT NOT NULL PRIMARY KEY,
+    "y" TEXT NOT NULL
+);
+"""
+}

@@ -1,11 +1,11 @@
 namespace normie
 
 priv fn plain(field: str, kind: str) -> ColumnInfo {
-    ColumnInfo { field: field.clone(), column: field.clone(), kind: kind.clone(), optional: false, unique: false, references: .None, name: "", back: "" }
+    ColumnInfo { field: field.clone(), column: field.clone(), kind: kind.clone(), optional: false, unique: false, references: .None, name: "", back: "", on_delete: "", default: "", stored: "", index: false, unique_with: [] }
 }
 
 test "a model is its table" {
-    assert User.model() == ModelInfo { table: "users", key: KeyInfo { table: "users", column: "id", kind: "i64" }, columns: [
+    assert User.model() == ModelInfo { path: "normie.User", table: "users", key: KeyInfo { table: "users", column: "id", kind: "i64" }, columns: [
         ColumnInfo { unique: true, ..plain("id", "i64") },
         plain("name", "str"),
         ColumnInfo { optional: true, ..plain("bio", "str") },
@@ -15,7 +15,7 @@ test "a model is its table" {
 test "a model knows its foreign keys and columns by other names" {
     let post = Post.model()
     assert post.find("user_id") == .Some(ColumnInfo { references: .Some(User.model().key), name: "author", back: "posts", ..plain("user_id", "i64") })
-    assert post.find("views") == .Some(ColumnInfo { column: "viewCount", ..plain("views", "i64") })
+    assert post.find("views") == .Some(ColumnInfo { column: "viewCount", default: "0", ..plain("views", "i64") })
     assert Settings.model().key.column == "user_id"
     // Named after the field when it says nothing, and free to point at its own table.
     let comment = Comment.model()

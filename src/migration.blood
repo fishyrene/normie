@@ -1,0 +1,53 @@
+/// Running migrations.
+namespace normie
+
+/// One change to the tables. `normie.migration_command` writes these.
+///
+/// They have a type of their own because only `normie.migrate` runs them safely.
+@derive(Eq, Show)
+pub struct Migration {
+    pub version: i64,
+    pub name: str,
+    pub up: str,
+}
+
+/// Brings the tables up to date, and says how many migrations it ran. Those that ran before are
+/// skipped, so call it each time the program starts:
+///
+/// ```blood
+/// let _ = normie.migrate(MIGRATIONS)?
+/// ```
+///
+/// All of them work or none does. Afterwards no foreign key may point at nothing: that fails with
+/// `ForeignKeyViolation`. A migration that was changed after it ran fails with `MigrationMismatch`.
+/// It has a transaction of its own, so inside another one it fails with `Transaction`.
+pub fn migrate(migrations: [Migration]) -> u64 needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() != .Sqlite { fail .Usage }
+    let steps: Vec<sql.Migration> = [sql.Migration { version: m.version, name: m.name.clone(), up: m.up.clone() } for m in migrations]
+    // Changing a table may mean to drop it and put a new one in its place. With foreign keys on, that
+    // would delete the rows that point at it, or empty their columns.
+    let were_on = foreign_keys()?
+    if were_on { switch_foreign_keys(false)? }
+    let back = false
+    defer { if were_on && !back { let _ = (try switch_foreign_keys(true)).ok() } }
+    let ran = sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+        let n = sql.migrate(steps)?
+        if n > 0 && !run_query(.Returning, sql"PRAGMA foreign_key_check")?.is_empty() { fail .ForeignKeyViolation }
+        n
+    } }?
+    if were_on { switch_foreign_keys(true)? }
+    back = true
+    ran
+}
+
+// `.Returning` asks the connection that writes. The others have settings of their own.
+priv fn foreign_keys() -> bool needs { sql.Db } fails { sql.Error } {
+    let rows = run_query(.Returning, sql"PRAGMA foreign_keys")?
+    if rows.is_empty() { fail .Internal }
+    rows[0].vals[0] == .Int(1)
+}
+/// SQLite ignores this inside a transaction, so it looks whether it worked.
+priv fn switch_foreign_keys(on: bool) needs { sql.Db } fails { sql.Error } {
+    let _ = if on { sql"PRAGMA foreign_keys = ON".exec()? } else { sql"PRAGMA foreign_keys = OFF".exec()? }
+    if foreign_keys()? != on { fail .Transaction }
+}

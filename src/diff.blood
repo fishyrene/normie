@@ -1,0 +1,143 @@
+/// What two schemas leave unclear: a column that went and one that came may be the same one.
+namespace normie
+
+/// Something only a person knows. `choices` are the names it may have had before, or empty when the
+/// answer is SQL.
+@derive(Eq, Show)
+pub struct Question {
+    pub key: str,
+    pub text: str,
+    pub choices: Vec<str>,
+}
+
+/// The answers so far, by the `key` of their question. For a name, an empty one means "it's new".
+pub struct Answers { pub known: Map<str, str> }
+pub fn Answers.new() -> Answers { Answers { known: Map.new() } }
+pub fn Answers.to(a: Answers, key: str) -> Option<str> { a.known.lookup(key) }
+
+/// The next question, or `None` when the answers are enough for `sqlite_steps`.
+pub fn next_question(old: Schema, new: Schema, answers: Answers) -> Option<Question> {
+    let gone: Vec<str> = [t.name.clone() for t in old.tables if new.find(t.name).is_none()]
+    for t in new.tables {
+        if old.find(t.name).is_some() { continue }
+        match answers.to("table ${t.name}") {
+            .Some(was) => { gone = without(gone, was) }
+            .None => {
+                if !gone.is_empty() { return .Some(Question { key: "table ${t.name}", text: "${t.name} is a new table. Did it have another name before?", choices: gone }) }
+            }
+        }
+    }
+    let (now, _) = after_renames(old, new, answers)
+    let (tables_only, _) = after_table_renames(old, new, answers)
+    for t in new.tables {
+        let .Some(before) = tables_only.find(t.name) else { continue }
+        let gone: Vec<str> = [c.name.clone() for c in before.columns if t.find(c.name).is_none()]
+        for c in t.columns {
+            if before.find(c.name).is_some() { continue }
+            match answers.to("column ${t.name}.${c.name}") {
+                .Some(was) => { gone = without(gone, was) }
+                .None => {
+                    if !gone.is_empty() { return .Some(Question { key: "column ${t.name}.${c.name}", text: "${t.name}.${c.name} is new. Did it have another name before?", choices: gone }) }
+                }
+            }
+        }
+    }
+    for t in new.tables {
+        let .Some(before) = now.find(t.name) else { continue }
+        if !shares_columns(before, t) { continue }
+        for c in t.columns {
+            if !needs_value(before, c) || answers.to("value ${t.name}.${c.name}").is_some() { continue }
+            let why = if before.find(c.name).is_some() { "can't be empty any more. What do the rows get where it is" } else { "is new and can't be empty. What do the rows get that are there already" }
+            return .Some(Question { key: "value ${t.name}.${c.name}", text: "${t.name}.${c.name} $why?", choices: [] })
+        }
+    }
+    .None
+}
+
+/// Whether anything in the rows of `before` stays. Without that, the table starts again empty.
+priv fn shares_columns(before: Table, t: Table) -> bool {
+    for c in before.columns { if t.find(c.name).is_some() { return true } }
+    false
+}
+
+/// Whether rows that are there already have nothing to put in `c`.
+priv fn needs_value(before: Table, c: TableColumn) -> bool {
+    if c.optional || !c.default.is_empty() { return false }
+    match before.find(c.name) {
+        .Some(was) => was.optional
+        // The database numbers the rows by itself.
+        .None => !(c.key && c.stored == "INTEGER")
+    }
+}
+
+priv fn without(names: Vec<str>, name: str) -> Vec<str> { [n.clone() for n in names if n != name] }
+
+/// Another name for a table, or for a column when `table` says of which.
+@derive(Eq, Show)
+priv struct Rename { table: str, from: str, to: str }
+
+/// `old` with the names that `new` has for the same things, and what was renamed, in order.
+priv fn after_renames(old: Schema, new: Schema, answers: Answers) -> (Schema, Vec<Rename>) {
+    let (now, renames) = after_table_renames(old, new, answers)
+    for t in new.tables {
+        let .Some(before) = now.find(t.name) else { continue }
+        for c in t.columns {
+            if before.find(c.name).is_some() { continue }
+            let was = answers.to("column ${t.name}.${c.name}") ?? ""
+            if was.is_empty() { continue }
+            now = rename_column(now, t.name, was, c.name)
+            renames.push(Rename { table: t.name.clone(), from: was, to: c.name.clone() })
+        }
+    }
+    (now, renames)
+}
+priv fn after_table_renames(old: Schema, new: Schema, answers: Answers) -> (Schema, Vec<Rename>) {
+    let now = old.clone()
+    let renames: Vec<Rename> = []
+    for t in new.tables {
+        if old.find(t.name).is_some() { continue }
+        let was = answers.to("table ${t.name}") ?? ""
+        if was.is_empty() { continue }
+        now = rename_table(now, was, t.name)
+        renames.push(Rename { table: "", from: was, to: t.name.clone() })
+    }
+    (now, renames)
+}
+
+/// The foreign keys that point at a table or column follow it, as they do in the database.
+priv fn rename_table(s: Schema, from: str, to: str) -> Schema {
+    let tables: Vec<Table> = []
+    for t in s.tables {
+        let columns: Vec<TableColumn> = []
+        for c in t.columns {
+            let references: Option<Target> = match c.references {
+                .Some(there) => .Some(Target { table: if there.table == from { to.clone() } else { there.table.clone() }, column: there.column.clone(), on_delete: there.on_delete.clone() })
+                .None => .None
+            }
+            columns.push(TableColumn { references, ..c.clone() })
+        }
+        tables.push(Table { name: if t.name == from { to.clone() } else { t.name.clone() }, columns, indexes: t.indexes.clone() })
+    }
+    Schema { version: s.version, tables }
+}
+priv fn rename_column(s: Schema, table: str, from: str, to: str) -> Schema {
+    let tables: Vec<Table> = []
+    for t in s.tables {
+        let columns: Vec<TableColumn> = []
+        for c in t.columns {
+            let references: Option<Target> = match c.references {
+                .Some(there) => .Some(Target { table: there.table.clone(), column: if there.table == table && there.column == from { to.clone() } else { there.column.clone() }, on_delete: there.on_delete.clone() })
+                .None => .None
+            }
+            let name = if t.name == table && c.name == from { to.clone() } else { c.name.clone() }
+            columns.push(TableColumn { name, references, ..c.clone() })
+        }
+        let indexes: Vec<Index> = []
+        for i in t.indexes {
+            let of: Vec<str> = [if t.name == table && n == from { to.clone() } else { n.clone() } for n in i.columns]
+            indexes.push(Index { columns: of, ..i.clone() })
+        }
+        tables.push(Table { name: t.name.clone(), columns, indexes })
+    }
+    Schema { version: s.version, tables }
+}
