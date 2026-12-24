@@ -8,7 +8,7 @@ fn with_default(c: TableColumn, sql: str) -> TableColumn { TableColumn { default
 fn pointing(name: str, table: str, on_delete: str) -> TableColumn { TableColumn { references: .Some(Target { table: table.clone(), column: "id", on_delete: on_delete.clone() }), ..number_column(name) } }
 fn table(name: str, columns: [TableColumn], indexes: [Index]) -> Table { Table { name: name.clone(), columns: [c.clone() for c in columns], indexes: [i.clone() for i in indexes] } }
 fn index(name: str, column: str, unique: bool) -> Index { Index { name: name.clone(), columns: [column.clone()], unique } }
-fn schema(tables: [Table]) -> Schema { Schema { version: SCHEMA_VERSION, tables: [t.clone() for t in tables] } }
+fn schema(tables: [Table]) -> Schema { Schema { tables: [t.clone() for t in tables], ..Schema.empty() } }
 
 /// The keys of all questions, when these are the answers in turn, and what to do then.
 fn plan_with(old: Schema, new: Schema, given: [str]) -> (Vec<str>, Vec<Step>) {
@@ -22,7 +22,7 @@ fn plan_with(old: Schema, new: Schema, given: [str]) -> (Vec<str>, Vec<Step>) {
         answers.known.insert(q.key.clone(), given[asked.len()].clone())
         asked.push(if q.choices.is_empty() { q.key.clone() } else { "${q.key}: ${std.text.join(q.choices, " ")}" })
     }
-    (asked, sqlite_steps(old, new, answers))
+    (asked, steps(old, new, answers))
 }
 fn sql_of(steps: Vec<Step>) -> str { std.text.join([s.sql.clone() for s in steps], "\n") }
 
@@ -144,4 +144,111 @@ DROP TABLE "tags";
 ALTER TABLE "normie_new_tags" RENAME TO "tags";
 CREATE UNIQUE INDEX "tags_guild_id_unique" ON "tags"("guild_id");
 """
+}
+
+/// Tables for PostgreSQL.
+fn tables(all: [Table]) -> Schema { Schema { tables: [t.clone() for t in all], ..Schema.empty(.Postgres) } }
+fn big(c: TableColumn) -> TableColumn { TableColumn { stored: "BIGINT", ..c.clone() } }
+
+test "PostgreSQL changes tables where they are" {
+    let old = tables([
+        table("posts", [id(), text("title"), maybe(text("body")), pointing("user_id", "users", "cascade"), text("gone")], [index("posts_title_index", "title", false), index("posts_user_id_index", "user_id", false)]),
+        table("users", [id(), text("age"), number_column("vip")], []),
+        table("logs", [id()], []),
+    ])
+    let new = tables([
+        table("articles", [id(), text("title"), text("body"), pointing("user_id", "users", "cascade"), text("must"), number_column("n")], [index("articles_title_index", "title", false), index("articles_user_id_index", "user_id", false)]),
+        table("users", [big(id()), number_column("age"), TableColumn { stored: "BOOLEAN", default: "FALSE", ..text("vip") }], [index("users_age_unique", "age", true)]),
+    ])
+    let (asked, steps) = plan_with(old, new, ["posts", "gone", DELETE_ROWS, "7"])
+    assert asked == ["table articles: posts logs", "column articles.must: gone", "value articles.body", "value articles.n"]
+    let said: Vec<str> = [s.what.clone() for s in steps if !s.what.is_empty()]
+    assert std.text.join(said, "\n") == """
+~ posts is called articles now
+~ articles.gone is called must now
+- table logs, and every row in it
+~ index posts_title_index is called articles_title_index now
+~ index posts_user_id_index is called articles_user_id_index now
++ articles.n
+~ articles.body can't be empty any more
+~ users.id is BIGINT now, not INTEGER
+~ users.age is INTEGER now, not TEXT
+~ users.vip is BOOLEAN now, not INTEGER, has the default FALSE now
++ index users_age_unique
+"""
+    assert sql_of(steps) == """
+ALTER TABLE "posts" RENAME TO "articles";
+ALTER TABLE "articles" RENAME CONSTRAINT "posts_pkey" TO "articles_pkey";
+ALTER TABLE "articles" RENAME CONSTRAINT "posts_user_id_fkey" TO "articles_user_id_fkey";
+ALTER TABLE "articles" RENAME COLUMN "gone" TO "must";
+ALTER TABLE "articles" DROP CONSTRAINT "articles_user_id_fkey";
+-- Deletes every row of logs.
+DROP TABLE "logs";
+ALTER INDEX "posts_title_index" RENAME TO "articles_title_index";
+ALTER INDEX "posts_user_id_index" RENAME TO "articles_user_id_index";
+ALTER TABLE "articles" ADD COLUMN "n" INTEGER;
+UPDATE "articles" SET "n" = 7;
+ALTER TABLE "articles" ALTER COLUMN "n" SET NOT NULL;
+-- Deletes the rows where articles.body is empty.
+DELETE FROM "articles" WHERE "body" IS NULL;
+ALTER TABLE "articles" ALTER COLUMN "body" SET NOT NULL;
+ALTER TABLE "users" ALTER COLUMN "id" TYPE BIGINT USING "id"::BIGINT;
+-- Look at users.age: it was TEXT. A row where that doesn't fit in INTEGER stops the migration.
+ALTER TABLE "users" ALTER COLUMN "age" TYPE INTEGER USING "age"::INTEGER;
+-- In users.vip, 0 is false now, and everything else is true.
+ALTER TABLE "users" ALTER COLUMN "vip" TYPE BOOLEAN USING "vip" <> 0;
+ALTER TABLE "users" ALTER COLUMN "vip" SET DEFAULT FALSE;
+-- Fails when rows share the same age. Delete all but one of them first.
+CREATE UNIQUE INDEX "users_age_unique" ON "users"("age");
+ALTER TABLE "articles" ADD CONSTRAINT "articles_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "users"("id") ON DELETE CASCADE;
+"""
+}
+
+test "new tables in PostgreSQL" {
+    // `replies` and `notes` point at each other, so one foreign key has to wait.
+    let new = tables([
+        table("notes", [big(id()), maybe(pointing("article_id", "articles", "set null")), maybe(pointing("reply_id", "replies", ""))], [index("notes_article_id_index", "article_id", false)]),
+        table("replies", [id(), pointing("note_id", "notes", ""), maybe(pointing("reply_id", "replies", ""))], []),
+        table("articles", [id()], []),
+        table("settings", [TableColumn { key: true, stored: "UUID", ..pointing("user_id", "users", "") }], []),
+        table("users", [TableColumn { default: "gen_random_uuid()", stored: "UUID", ..id() }, with_default(text("since"), "now()")], []),
+    ])
+    let (_, steps) = plan_with(Schema.empty(.Postgres), new, [])
+    assert sql_of(steps) == """
+CREATE TABLE "articles" (
+    "id" INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY
+);
+CREATE TABLE "users" (
+    "id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    "since" TEXT NOT NULL DEFAULT now()
+);
+CREATE TABLE "settings" (
+    "user_id" UUID PRIMARY KEY REFERENCES "users"("id")
+);
+CREATE TABLE "notes" (
+    "id" BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    "article_id" INTEGER REFERENCES "articles"("id") ON DELETE SET NULL,
+    "reply_id" INTEGER
+);
+CREATE INDEX "notes_article_id_index" ON "notes"("article_id");
+CREATE TABLE "replies" (
+    "id" INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    "note_id" INTEGER NOT NULL REFERENCES "notes"("id"),
+    "reply_id" INTEGER REFERENCES "replies"("id")
+);
+ALTER TABLE "notes" ADD CONSTRAINT "notes_reply_id_fkey" FOREIGN KEY ("reply_id") REFERENCES "replies"("id");
+"""
+}
+
+test "what a change of type means in PostgreSQL" {
+    assert converted("x", "SMALLINT", "bigint") == ("x::bigint", "") && converted("x", "BIGINT", "INTEGER").1.starts_with("Look at %: it was BIGINT.")
+    assert converted("x", "REAL", "NUMERIC") == ("x::NUMERIC", "") && converted("x", "UUID", "TEXT") == ("x::TEXT", "")
+    assert converted("x", "TIMESTAMPTZ", "BIGINT").0 == "x::TEXT::BIGINT" && converted("x", "BYTEA", "TEXT").0 == "convert_from(x, 'UTF8')"
+    assert converted("x", "DOUBLE PRECISION", "BIGINT") == ("trunc(x)::BIGINT", "What is after the point in % goes.")
+}
+
+test "names in PostgreSQL" {
+    let long = "a23456789_123456789_123456789_123456789_123456789_123456789_123"
+    assert foreign_key_name("a", "b") == "a_b_fkey" && primary_key_name("a") == "a_pkey"
+    assert primary_key_name(long).len() == 63 && foreign_key_name(long, "b").len() == 63 && foreign_key_name(long, "b") != foreign_key_name(long, "c")
 }

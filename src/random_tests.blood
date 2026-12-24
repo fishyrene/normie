@@ -8,36 +8,47 @@ struct Pile { tables: Map<str, Vec<Map<str, str>>> }
 fn one_of_these(mut r: std.rand.Rng, from: Vec<str>) -> str { from[r.below(from.len())].clone() }
 fn chance(mut r: std.rand.Rng, n: u64) -> bool { r.below(n) == 0 }
 
+fn defaults_for(stored: str) -> Vec<str> {
+    match sort_of(stored) {
+        .Text => ["'it''s'", "('d' || 1)"]
+        .Truth => ["TRUE", "FALSE"]
+        _ => ["5", "-1", "(1 + 1)"]
+    }
+}
+
 /// `first` is the name of the table that may change only in upper and lower case.
-fn random_schema(mut r: std.rand.Rng, first: str) -> Schema {
+fn random_schema(mut r: std.rand.Rng, first: str) -> Schema needs { sql.Db } {
+    let postgres = on_postgres()
+    let types: Vec<str> = if postgres { ["TEXT", "BIGINT", "DOUBLE PRECISION", "INTEGER", "BOOLEAN"] } else { ["TEXT", "INTEGER", "REAL"] }
     let names: Vec<str> = [n.clone() for n in [first.clone(), "t2", "t3"] if !chance(mut r, 3)]
     if names.is_empty() { names.push(first.clone()) }
     // The key of each table is there first, so that others can point at it.
-    let keys: Vec<TableColumn> = [TableColumn { key: true, ..blank(if chance(mut r, 5) { "code" } else { "id" }, if chance(mut r, 4) { "TEXT" } else { "INTEGER" }) } for _ in names]
+    let keys: Vec<TableColumn> = [TableColumn { key: true, ..blank(if chance(mut r, 5) { "code" } else { "id" }, if chance(mut r, 4) { "TEXT" } else if postgres && chance(mut r, 2) { "BIGINT" } else { "INTEGER" }) } for _ in names]
+    if postgres { for i in 0..keys.len() { keys[i].given = keys[i].stored != "TEXT" && chance(mut r, 4) } }
     let tables: Vec<Table> = []
     for i in 0..names.len() {
         let columns: Vec<TableColumn> = [keys[i].clone()]
         let indexes: Vec<Index> = []
         for name in ["a", "b", "c", "d"] {
             if chance(mut r, 3) { continue }
-            let c = blank(name, one_of_these(mut r, ["TEXT", "INTEGER", "REAL"]))
+            let c = blank(name, one_of_these(mut r, types))
             c.optional = chance(mut r, 2)
-            if chance(mut r, 3) { c.default = one_of_these(mut r, if c.stored == "TEXT" { ["'it''s'", "('d' || 1)"] } else { ["5", "-1", "(1 + 1)"] }) }
             if chance(mut r, 6) {
                 let there = r.below(names.len())
                 c.stored = keys[there].stored.clone()
                 c.references = .Some(Target { table: names[there].clone(), column: keys[there].name.clone(), on_delete: if c.optional { one_of_these(mut r, ["", "cascade", "set null"]) } else { one_of_these(mut r, ["", "cascade"]) } })
             }
+            if chance(mut r, 3) { c.default = one_of_these(mut r, defaults_for(c.stored)) }
             if chance(mut r, 3) {
                 // Rows that are there may all get the same default, so that can't be unique.
-                let unique = c.optional && c.default.is_empty() && chance(mut r, 2)
+                let unique = c.optional && c.default.is_empty() && c.stored != "BOOLEAN" && chance(mut r, 2)
                 indexes.push(Index { name: "${names[i]}_${name}_${if unique { "unique" } else { "index" }}", columns: [name.clone()], unique })
             }
             columns.push(c)
         }
         tables.push(Table { name: names[i].clone(), columns, indexes })
     }
-    Schema { version: SCHEMA_VERSION, tables }
+    Schema { tables, ..Schema.empty(sql.Db.dialect()) }
 }
 fn blank(name: str, stored: str) -> TableColumn { TableColumn { name: name.clone(), stored: stored.clone(), optional: false, key: false, default: "", references: .None } }
 
@@ -48,7 +59,14 @@ fn fill(s: Schema) -> Pile {
         for i in 1u64..=3 {
             let row: Map<str, str> = Map.new()
             for c in t.columns {
-                row.insert(c.name.clone(), if c.optional && i == 3 { "NULL" } else if c.key || c.references.is_some() { "$i" } else if c.stored == "TEXT" { "${c.name}$i" } else if c.stored == "REAL" { "$i.25" } else { "${100 + i}" })
+                row.insert(c.name.clone(), if c.optional && i == 3 { "NULL" } else if c.key || c.references.is_some() { "$i" } else {
+                    match sort_of(c.stored) {
+                        .Text => "${c.name}$i"
+                        .Real => "$i.25"
+                        .Truth => if i == 2 { "false" } else { "true" }
+                        _ => "${100 + i}"
+                    }
+                })
             }
             rows.push(row)
         }
@@ -73,7 +91,8 @@ fn inserts(s: Schema, pile: Pile) -> str {
 }
 
 /// Somebody who answers anything that can work.
-fn random_answers(mut r: std.rand.Rng, old: Schema, new: Schema) -> Answers {
+fn random_answers(mut r: std.rand.Rng, old: Schema, new: Schema) -> Answers needs { sql.Db } {
+    let postgres = on_postgres()
     let answers = Answers.new()
     while next_question(old, new, answers) is .Some(q) {
         let answer = ""
@@ -81,10 +100,21 @@ fn random_answers(mut r: std.rand.Rng, old: Schema, new: Schema) -> Answers {
         let dot = (try place.find(".")).ok() ?? place.len()
         let now = (new.find(place[0..dot].clone()) ?? Table { name: "", columns: [], indexes: [] }).find(place[std.num.min(dot + 1, place.len())..place.len()].clone())
         if q.choices.is_empty() {
-            if now is .Some(c) { answer = if q.can_delete && chance(mut r, 2) { DELETE_ROWS } else if c.key { "'n' || rowid" } else if c.references.is_some() { "1" } else if c.stored == "TEXT" { "'v'" } else { "7" } }
+            if now is .Some(c) { 
+                // PostgreSQL deletes what goes with a row, or refuses. That has a test of its own.
+                let table = place[0..dot].clone()
+                let can_delete = q.can_delete && !(postgres && (is_pointed_at(new, table) || is_pointed_at(old, source_of(old, answers, table).name)))
+                answer = if can_delete && chance(mut r, 2) { DELETE_ROWS } else if c.key { if !postgres { "'n' || rowid" } else if c.stored == "TEXT" { "gen_random_uuid()" } else { "(SELECT count(*) FROM ${quoted(table)} o WHERE o.ctid <= ${quoted(table)}.ctid)" } } else if c.references.is_some() { "1" } else {
+                    match sort_of(c.stored) {
+                        .Text => "'v'"
+                        .Truth => "TRUE"
+                        _ => "7"
+                    }
+                }
+             }
         } else if !chance(mut r, 3) {
             answer = one_of_these(mut r, q.choices)
-            if place == "T1" && old.find("t1").is_some() { answer = if q.choices.contains("t1") { "t1" } else { "" } }
+            if !postgres && place == "T1" && old.find("t1").is_some() { answer = if q.choices.contains("t1") { "t1" } else { "" } }
             // A key takes what is in another column only when that is a key's worth of values.
             if now is .Some(c) { if c.key && !(source_of(old, answers, place[0..dot].clone()).find(answer) is .Some(was) && was.key && was.stored == c.stored) { answer = "" } }
         }
@@ -97,8 +127,32 @@ fn source_of(old: Schema, answers: Answers, table: str) -> Table {
     old.find(table) ?? (old.find(answers.to("table $table") ?? "") ?? Table { name: "", columns: [], indexes: [] })
 }
 
+fn is_pointed_at(s: Schema, table: str) -> bool {
+    for t in s.tables {
+        for c in t.columns { if c.references is .Some(there) && there.table == table { return true } }
+    }
+    false
+}
+
+/// A cell in a column of another type. SQLite takes everything everywhere, and `!` is where PostgreSQL
+/// has to give up.
+fn cast(cell: str, was: TableColumn, c: TableColumn, postgres: bool) -> str {
+    let (from, to) = (sort_of(was.stored), sort_of(c.stored))
+    let number: Option<i64> = try std.num.parse_i64(cell)
+    let is_whole = number.is_some()
+    match (from, to) {
+        (.Real, .Whole) => cell.split(".")[0].clone()
+        (.Text, .Whole) => if is_whole || !postgres { cell.clone() } else { "!" }
+        (.Text, .Real) => if (try std.num.parse_f64(cell)).is_ok() || !postgres { cell.clone() } else { "!" }
+        (.Text, .Truth) => if cell == "1" { "true" } else { "!" }
+        (.Whole, .Truth) | (.Real, .Truth) => "true"
+        (.Truth, .Whole) | (.Truth, .Real) => if cell == "true" { "1" } else { "0" }
+        _ => cell.clone()
+    }
+}
+
 /// The rows as they should be afterwards. `#` is a key that the database picked.
-fn moved(old: Schema, new: Schema, answers: Answers, pile: Pile) -> Pile {
+fn moved(old: Schema, new: Schema, answers: Answers, pile: Pile, postgres: bool) -> Pile {
     let out = Pile { tables: Map.new() }
     for t in new.tables {
         let before = source_of(old, answers, t.name)
@@ -120,10 +174,9 @@ fn moved(old: Schema, new: Schema, answers: Answers, pile: Pile) -> Pile {
                     .Some(was) => {
                         let there = row.lookup(was) ?? "?"
                         if there == "NULL" && !c.optional && value == DELETE_ROWS { stays = false }
-                        let whole = c.stored == "INTEGER" && (before.find(was) ?? c).stored == "REAL"
-                        if there == "NULL" && !c.optional { value } else if whole { there.split(".")[0].clone() } else { there }
+                        if there != "NULL" { cast(there, before.find(was) ?? c, c, postgres) } else if c.optional { there } else { value }
                     }
-                    .None => if c.key && c.stored == "INTEGER" { "#" } else { value }
+                    .None => if is_numbered(c, postgres) { "#" } else { value }
                 }
                 now.insert(c.name.clone(), cell)
             }
@@ -141,8 +194,11 @@ fn worked_out(sql: str, row: u64) -> str {
         "('d' || 1)" => "d1"
         "(1 + 1)" => "2"
         "'n' || rowid" => "n$row"
+        "gen_random_uuid()" => "#"
+        "TRUE" => "true"
+        "FALSE" => "false"
         "'v'" => "v"
-        _ => sql.clone()
+        _ => if sql.starts_with("(SELECT count(*)") { "#" } else { sql.clone() }
     }
 }
 fn points_at_nothing(s: Schema, pile: Pile) -> bool {
@@ -151,7 +207,8 @@ fn points_at_nothing(s: Schema, pile: Pile) -> bool {
             let .Some(there) = c.references else { continue }
             let keys: Vec<str> = []
             for row in pile.tables.lookup(there.table) ?? [] { keys.push(row.lookup(there.column) ?? "?") }
-            if keys.contains("#") { keys = ["1", "2", "3"] }
+            // The database counts from 1.
+            if keys.contains("#") { keys = if c.stored == "TEXT" { [] } else { ["$n" for n in 1..=keys.len()] } }
             for row in pile.tables.lookup(t.name) ?? [] {
                 let cell = row.lookup(c.name) ?? "?"
                 if cell != "NULL" && !keys.contains(cell) { return true }
@@ -159,6 +216,25 @@ fn points_at_nothing(s: Schema, pile: Pile) -> bool {
         }
     }
     false
+}
+
+/// What has to stop the migration, if anything: a cell that doesn't fit, or two rows with the same value.
+fn stopped_by(s: Schema, pile: Pile) -> Vec<sql.Error> {
+    let out: Vec<sql.Error> = []
+    if points_at_nothing(s, pile) { out.push(.ForeignKeyViolation) }
+    for t in s.tables {
+        let rows = pile.tables.lookup(t.name) ?? []
+        for row in rows { for c in t.columns { if row.lookup(c.name) == .Some("!") { out.push(.Decode) } } }
+        for i in t.indexes {
+            if !i.unique { continue }
+            let seen: Set<str> = Set.new()
+            for row in rows {
+                let cell = row.lookup(i.columns[0]) ?? "?"
+                if cell != "NULL" && !seen.insert(cell) { out.push(.UniqueViolation) }
+            }
+        }
+    }
+    out
 }
 
 fn rows_of(text: str) -> Vec<sql.Record> needs { sql.Db } fails { sql.Error } {
@@ -174,6 +250,7 @@ fn cell_text(v: sql.Val) -> str {
             let out = "$x"
             if out.ends_with(".0") { out[0..out.len() - 2].clone() } else { out }
         }
+        .Bool(b) => "$b"
         .Text(t) => if t.ends_with(".0") { t[0..t.len() - 2].clone() } else { t.clone() }
         _ => "?"
     }
@@ -185,6 +262,7 @@ fn lines_of(text: str, cells: [u64]) -> str needs { sql.Db } fails { sql.Error }
 }
 /// Everything the database says about its tables, whatever the order of their columns.
 fn structure(s: Schema) -> str needs { sql.Db } fails { sql.Error } {
+    if on_postgres() { return postgres_structure()? }
     let out = lines_of("SELECT name FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%'", [0])?
     for t in s.tables {
         out.push("\n== ${t.name}\n${lines_of("PRAGMA table_info(${t.name})", [1, 2, 3, 4, 5])?}\n${lines_of("PRAGMA foreign_key_list(${t.name})", [2, 3, 4, 6])?}")
@@ -192,6 +270,12 @@ fn structure(s: Schema) -> str needs { sql.Db } fails { sql.Error } {
         out.push("\n${lines_of("PRAGMA index_list(${t.name})", [1, 2])?}")
     }
     out
+}
+fn postgres_structure() -> str needs { sql.Db } fails { sql.Error } {
+    let columns = lines_of("SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attidentity::TEXT, pg_get_expr(d.adbin, d.adrelid) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE c.relkind = 'r' AND c.relnamespace = current_schema()::REGNAMESPACE AND a.attnum > 0 AND NOT a.attisdropped AND c.relname <> 'schema_migrations'", [0, 1, 2, 3, 4, 5])?
+    let constraints = lines_of("SELECT conrelid::REGCLASS::TEXT, conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE connamespace = current_schema()::REGNAMESPACE AND contype <> 'n' AND conrelid <> 'schema_migrations'::REGCLASS", [0, 1, 2])?
+    let indexes = lines_of("SELECT replace(indexdef, current_schema() || '.', '') FROM pg_indexes WHERE schemaname = current_schema() AND tablename <> 'schema_migrations'", [0])?
+    "$columns\n$constraints\n$indexes"
 }
 /// The rows in the database, and the same from `pile`.
 fn contents(t: Table, pile: Pile) -> (str, str) needs { sql.Db } fails { sql.Error } {
@@ -207,49 +291,73 @@ fn contents(t: Table, pile: Pile) -> (str, str) needs { sql.Db } fails { sql.Err
     (lines_of("SELECT ${std.text.join(names, ", ")} FROM ${quoted(t.name)}", all)?, std.text.join(want, "\n"))
 }
 
-fn sql_for(old: Schema, new: Schema, answers: Answers) -> str { std.text.join([s.sql.clone() for s in sqlite_steps(old, new, answers)], "\n") }
+fn sql_for(old: Schema, new: Schema, answers: Answers) -> str { std.text.join([s.sql.clone() for s in steps(old, new, answers)], "\n") }
 
-/// Whether the rows could come along.
-fn try_one(mut r: std.rand.Rng) -> bool needs { sql.Db, std.sys.Clock, std.test.Asserts } fails { sql.Error } {
+/// SQLite looks at foreign keys once a migration is over, PostgreSQL after every statement.
+fn unordered(inserts: str) -> str needs { sql.Db } {
+    if !on_postgres() { return inserts.clone() }
+    "SET LOCAL session_replication_role = replica;\n$inserts\nSET LOCAL session_replication_role = origin;"
+}
+
+/// Two random schemas, and what `try_one` does with them.
+struct Trial { old: Schema, new: Schema, answers: Answers, first: Migration, second: Migration }
+
+fn random_trial(mut r: std.rand.Rng) -> Trial needs { sql.Db } {
+    let database = sql.Db.dialect()
     let (old, new) = (random_schema(mut r, "t1"), random_schema(mut r, one_of_these(mut r, ["t1", "T1"])))
     let answers = random_answers(mut r, old, new)
-    let pile = fill(old)
-    let first = Migration { version: 1, name: "old", up: "${sql_for(Schema.empty(), old, Answers.new())}\n${inserts(old, pile)}" }
-    let second = Migration { version: 2, name: "new", up: "${sql_for(old, new, answers)}\n" }
-    if (try migrate([first.clone()])) is .Err(e) { std.r#test.fail_msg("$e in the first\n${first.up}") }
-    let before = structure(old)?
-    let want = moved(old, new, answers, pile)
-    let ran = try migrate([first, second.clone()])
-    let story = "\nFROM\n${sql_for(Schema.empty(), old, Answers.new())}\nWITH\n${second.up}"
-    if points_at_nothing(new, want) {
-        std.r#test.assert_eq("refused$story", "${ran is .Err(.ForeignKeyViolation)}", "true")
-        std.r#test.assert_eq("untouched$story", structure(old)?, before)
-        for t in old.tables {
-            let (has, had) = contents(t, pile)?
-            std.r#test.assert_eq("rows of ${t.name} untouched$story", has, had)
+    let first = Migration { version: 1, name: "old", database, up: "${sql_for(Schema.empty(database), old, Answers.new())}\n${unordered(inserts(old, fill(old)))}\n" }
+    let second = Migration { version: 2, name: "new", database, up: "${sql_for(old, new, answers)}\n-- That was it.\nSELECT 1;" }
+    Trial { old, new, answers, first, second }
+}
+/// How the tables of `s` look when they are made from nothing.
+fn fresh(s: Schema) -> str needs { sql.Db } fails { sql.Error } {
+    let _ = migrate([Migration { version: 1, name: "new", database: sql.Db.dialect(), up: "${sql_for(Schema.empty(sql.Db.dialect()), s, Answers.new())}" }])?
+    structure(s)?
+}
+
+/// What the tables look like now, or nothing when the rows couldn't come along.
+fn try_one(t: Trial) -> Option<(str, str)> needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let pile = fill(t.old)
+    if (try migrate([t.first.clone()])) is .Err(e) { std.r#test.fail_msg("$e in the first\n${t.first.up}") }
+    let before = structure(t.old)?
+    let want = moved(t.old, t.new, t.answers, pile, on_postgres())
+    let ran = try migrate([t.first.clone(), t.second.clone()])
+    let story = "\nFROM\n${t.first.up}\nWITH\n${t.second.up}"
+    let stops = stopped_by(t.new, want)
+    if !stops.is_empty() {
+        let refused = if ran is .Err(e) { stops.contains(e) } else { false }
+        std.r#test.assert_eq("refused for $stops, and not $ran$story", "$refused", "true")
+        std.r#test.assert_eq("untouched$story", structure(t.old)?, before)
+        for table in t.old.tables {
+            let (has, had) = contents(table, pile)?
+            std.r#test.assert_eq("rows of ${table.name} untouched$story", has, had)
         }
-        return false
+        return .None
     }
     if ran is .Err(e) { std.r#test.fail_msg("$e$story") }
-    for t in new.tables {
-        let (has, should) = contents(t, want)?
-        std.r#test.assert_eq("rows of ${t.name}$story", has, should)
+    for table in t.new.tables {
+        let (has, should) = contents(table, want)?
+        std.r#test.assert_eq("rows of ${table.name}$story", has, should)
     }
-    let changed = structure(new)?
-    let fresh = provide { sql.sqlite.Memory } {
-        let _ = migrate([Migration { version: 1, name: "new", up: sql_for(Schema.empty(), new, Answers.new()) }])?
-        structure(new)?
-    }
-    std.r#test.assert_eq("tables$story", changed, fresh)
-    std.r#test.assert_eq("foreign keys", lines_of("PRAGMA foreign_keys", [0])?, "1")
-    true
+    .Some((structure(t.new)?, story))
 }
 
 test "random tables come out as they should" (seed: u64) {
     let r = std.rand.seeded(seed)
     let came: u64 = 0
     provide { std.sys.Host } {
-        for _ in 0..20 { provide { sql.sqlite.Memory } { if try_one(mut r)? { came += 1 } } }
+        for _ in 0..20 {
+            provide { sql.sqlite.Memory } {
+                let t = random_trial(mut r)
+                if try_one(t)? is .Some(now) {
+                    came += 1
+                    let should = provide { sql.sqlite.Memory } { fresh(t.new)? }
+                    std.r#test.assert_eq("tables${now.1}", now.0, should)
+                    std.r#test.assert_eq("foreign keys", lines_of("PRAGMA foreign_keys", [0])?, "1")
+                }
+            }
+        }
     }
     // The others have a foreign key that points at nothing afterwards.
     assert came >= 5

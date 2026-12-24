@@ -1,21 +1,43 @@
 /// Starting from a database that something else made.
 namespace normie.cli
 
-/// Writes a first migration that makes the tables of `file`, unless they are there already. So it does
-/// nothing to that database, and a new one gets the same start.
-fn adopt(p: Project, file: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Halt, std.sys.IoError } {
+/// Writes a first migration that makes the tables of a database, unless they are there already. So it
+/// changes nothing in that one, and a new one gets the same start. `from` is a file of SQLite, or the
+/// address of a PostgreSQL database.
+fn adopt(p: Project, from: str) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { Halt, std.sys.IoError } {
     let folder = read_folder(p)?
     if !folder.files.is_empty() { fail Halt { why: "${p.folder} has migrations already, and adopting is for the first one." } }
-    let found = look_into(file)?
-    if found.made.is_empty() { fail Halt { why: "$file has no tables." } }
+    let postgres = is_address(from)
+    let text = read_file(std.path.join(p.root, "package.blood"))?
+    let (other, needed, name) = if postgres { ("sql.sqlite", "sql.pg", "PostgreSQL") } else { ("sql.pg", "sql.sqlite", "SQLite") }
+    if manifest_uses(text, other) && !manifest_uses(text, needed) { fail Halt { why: "${p.name} uses $other. For a $name database, its package.blood needs a Dep for $needed." } }
+    let found = if postgres { look_into_postgres(from)? } else { look_into(from)? }
+    if found.tables.tables.is_empty() { fail Halt { why: "There are no tables in that database." } }
+    let renames = postgres && found.made.any({ s => s.contains("RENAME CONSTRAINT") })
     let name = add_file(p, folder, "start", std.text.join(found.made, "\n"), found.tables)?
     for t in found.tables.tables { std.sys.Stdio.eprintln("  ${t.name}, with ${count(t.columns.len(), "column")}") }
     if !found.unknown.is_empty() {
-        std.sys.Stdio.eprintln("\nnormie doesn't know these. A migration that makes their table again would leave them out: write\nthem into it by hand then.\n")
+        std.sys.Stdio.eprintln("\n${if postgres { UNKNOWN_TO_POSTGRES } else { UNKNOWN_TO_SQLITE }}\n")
         for one in found.unknown { std.sys.Stdio.eprintln("  $one") }
+        if !postgres && found.unknown.any({ one => one.starts_with("the view ") }) { std.sys.Stdio.eprintln("\n$VIEWS_STOP_IT") }
     }
-    std.sys.Stdio.eprintln("\nWrote ${p.folder}/$name, which does nothing to a database that has these tables.\nNow write the models as you want them, and `normie migrate` writes what has to change.")
+    if !found.apart.is_empty() {
+        std.sys.Stdio.eprintln("\nThese aren't in the migration. A new database only gets them when you write them into it:\n")
+        for one in found.apart { std.sys.Stdio.eprintln("  $one") }
+    }
+    if !found.broken.is_empty() {
+        std.sys.Stdio.eprintln("\n`normie migrate` only goes through when each foreign key points at something. Correct these first:\n")
+        for one in found.broken { std.sys.Stdio.eprintln("  $one") }
+    }
+    std.sys.Stdio.eprintln("\nWrote ${p.folder}/$name. In a database that has these tables,\nit ${if renames { RENAMES } else { "changes nothing." }}\nNow `normie generate` writes models for them.")
 }
+
+const HAS_MIGRATIONS: str = "This database has a table schema_migrations already, from sql.migrate or another tool. normie keeps its own\nnotes in one with that name, so it can't go on from here yet."
+
+const UNKNOWN_TO_SQLITE: str = "normie doesn't know these. When a migration makes their table again, they are gone: write them into it\nby hand then."
+const VIEWS_STOP_IT: str = "A view has to go before that, with DROP VIEW at the start of the migration, and come back at its end."
+const UNKNOWN_TO_POSTGRES: str = "Models can't say these. They are in the migration, and normie leaves them alone after that:"
+const RENAMES: str = "only gives some keys the names that PostgreSQL would give them, as normie finds them by those."
 
 struct Found {
     tables: normie.Schema,
@@ -23,6 +45,10 @@ struct Found {
     made: Vec<str>,
     /// What is in there and can't be in a `normie.Schema`.
     unknown: Vec<str>,
+    /// What a new database doesn't get.
+    apart: Vec<str>,
+    /// Foreign keys that point at nothing. SQLite only looks when it's told to.
+    broken: Vec<str> = [],
 }
 
 /// Reads a copy, as opening a database already changes its files. What was written last may still be
@@ -42,21 +68,46 @@ fn look_into(file: str) -> Found needs { std.sys.Clock, std.sys.Env, std.sys.Fs 
 }
 
 fn read_tables() -> Found needs { sql.Db } fails { Halt, sql.Error } {
-    let out = Found { tables: normie.Schema.empty(), made: [], unknown: [] }
+    let out = Found { tables: normie.Schema.empty(), made: [], unknown: [], apart: [] }
     let virtual: Vec<str> = []
     for row in rows_of("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite~_%' ESCAPE '~' ORDER BY type <> 'table', rowid")? {
         let (kind, name, made) = (text_at(row, 0), text_at(row, 1), text_at(row, 2))
-        if name == "schema_migrations" { fail Halt { why: "This database has migrations from sql.migrate, and normie can't go on from those yet." } }
+        if name == "schema_migrations" { fail Halt { why: HAS_MIGRATIONS } }
         // `notes_data` and others, which the virtual table `notes` keeps for itself.
         if virtual.any({ v => name.starts_with("${v}_") }) { continue }
         out.made.push(unless_there(made))
         if std.text.ascii_lower_str(made).starts_with("create virtual") {
             virtual.push(name.clone())
             out.unknown.push("the virtual table $name")
+        } else if kind == "table" && !is_name(name) {
+            out.unknown.push("the table $name: $NO_NAME")
         } else if kind == "table" {
             out.tables.tables.push(read_table(name, mut out.unknown)?)
             for rule in rules_in(made) { out.unknown.push("$rule in $name") }
         } else if kind != "index" { out.unknown.push("the $kind $name") }
+    }
+    for i in 0..out.tables.tables.len() {
+        for k in 0..out.tables.tables[i].columns.len() {
+            let .Some(there) = out.tables.tables[i].columns[k].references.clone() else { continue }
+            if is_name(there.table) { continue }
+            out.tables.tables[i].columns[k].references = .None
+            out.unknown.push("the foreign key from ${out.tables.tables[i].name} to ${there.table}")
+        }
+    }
+    for row in rows_of("SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE '%references%' ORDER BY rowid")? {
+        let name = text_at(row, 0)
+        // It fails when a foreign key points at a column that isn't a key, or at no column at all.
+        let .Some(rows) = (try rows_of("PRAGMA foreign_key_check(${quoted(name)})")).ok() else {
+            out.broken.push("$name: what a foreign key of it points at isn't a key, or isn't there")
+            continue
+        }
+        let parents: Vec<str> = []
+        for one in rows { if !parents.contains(text_at(one, 2)) { parents.push(text_at(one, 2)) } }
+        for parent in parents {
+            let n: u64 = 0
+            for one in rows { if text_at(one, 2) == parent { n += 1 } }
+            out.broken.push("$name: ${count(n, "row")} without the row of $parent that ${if n == 1 { "it points" } else { "they point" }} at")
+        }
     }
     out
 }
@@ -125,12 +176,13 @@ fn read_table(name: str, mut unknown: Vec<str>) -> normie.Table needs { sql.Db }
     for row in rows {
         // Several columns that are the key together are only unique to normie. See below.
         let key = keys == 1 && number_at(row, 5) > 0
+        let stored = kind_of(text_at(row, 2), key)
         columns.push(normie.TableColumn {
             name: text_at(row, 1),
-            stored: kind_of(text_at(row, 2), key),
+            stored: stored.clone(),
             optional: !key && number_at(row, 3) == 0,
             key,
-            default: default_of(text_at(row, 4)),
+            default: default_of(text_at(row, 4), stored),
             references: .None,
         })
     }
@@ -140,7 +192,7 @@ fn read_table(name: str, mut unknown: Vec<str>) -> normie.Table needs { sql.Db }
         if column.is_empty() { column = key_of(there)? }
         let then = std.text.ascii_lower_str(text_at(row, 6))
         for i in 0..columns.len() {
-            if columns[i].name == text_at(row, 3) { columns[i].references = .Some(normie.Target { table: there.clone(), column: column.clone(), on_delete: if then == "no action" { "" } else { then.clone() } }) }
+            if columns[i].name == text_at(row, 3) { columns[i].references = .Some(normie.Target { table: there.clone(), column: column.clone(), on_delete: if then is "cascade" | "set null" { then.clone() } else { "" } }) }
         }
     }
     let indexes: Vec<normie.Index> = []
@@ -170,21 +222,30 @@ fn kind_of(written: str, key: bool) -> str {
     if kind.contains("char") || kind.contains("clob") || kind.contains("text") { return "TEXT" }
     if kind.is_empty() || kind.contains("blob") { return "BLOB" }
     if kind.contains("real") || kind.contains("floa") || kind.contains("doub") { return "REAL" }
-    "NUMERIC"
+    // The others turn numbers into numbers and keep the rest. What it was called says more: `DATETIME`.
+    written.clone()
 }
 
-/// A default the way normie writes it: plain when it's a value, in parentheses when SQLite works it out.
-fn default_of(written: str) -> str {
+/// A default the way normie writes it: plain when it's a value, in parentheses when the database works
+/// it out. A value is what the column makes of it, so that `'5'` for a number is 5.
+fn default_of(written: str, stored: str) -> str {
     let low = std.text.ascii_lower_str(written)
+    let kind = std.text.ascii_lower_str(stored)
     if low is "" | "null" { return "" }
     if low is "true" | "false" { return if low == "true" { "TRUE" } else { "FALSE" } }
-    if (try std.num.parse_f64(written)).is_ok() { return written.clone() }
-    if written.len() >= 2 && written.starts_with("'") && written.ends_with("'") {
-        let inside = written[1..written.len() - 1].clone().replace("''", "")
-        if !inside.contains("'") { return written.clone() }
+    // SQLite takes "this" for a text here, when nothing is called that.
+    let value = if written.len() >= 2 && written.starts_with("\"") && written.ends_with("\"") && !written[1..written.len() - 1].contains("\"") { "'${written[1..written.len() - 1].clone().replace("'", "''")}'" } else { written.clone() }
+    let bare = if normie.is_plain(value) && value.starts_with("'") { value[1..value.len() - 1].clone() } else { value.clone() }
+    let is_text = kind.contains("text") || kind.contains("char")
+    if (try std.num.parse_f64(bare)).ok() is .Some(x) {
+        if is_text { return "'$bare'" }
+        if kind.contains("bool") { return if x == 0.0 { "FALSE" } else { "TRUE" } }
+        if kind.contains("int") { return if (try std.num.parse_i64(bare)).ok() is .Some(n) { "$n" } else { bare } }
+        if kind is "real" | "double precision" { return "$x" }
+        return bare
     }
-    if written.starts_with("(") && written.ends_with(")") { return written.clone() }
-    "($written)"
+    if normie.is_plain(value) || is_wrapped(value) { return value }
+    "($value)"
 }
 
 fn rows_of(text: str) -> Vec<sql.Record> needs { sql.Db } fails { sql.Error } {

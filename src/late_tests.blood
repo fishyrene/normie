@@ -19,14 +19,15 @@ struct Remark {
 }
 
 test "fields go by other names, and models are shapes too" {
-    provide { std.sys.Host, sql.sqlite.Memory } {
-        open_blog()?
-        let post = get<FullPost, i64>(2)?
-        assert post == .Some(FullPost { heading: "two", views: 50, author: User { id: 1, name: "ada", bio: .Some("hi") }, thread: [
-            Remark { id: 1, parent: .None, answers: [Comment { id: 2, post_id: 2, parent_id: .Some(1), body: "thanks" }, Comment { id: 4, post_id: 2, parent_id: .Some(1), body: "agreed" }] },
-            Remark { id: 2, parent: .Some(Reply { body: "nice" }), answers: [] },
-            Remark { id: 4, parent: .Some(Reply { body: "nice" }), answers: [] },
-        ] })
-        assert find<User>().count()? == 3
-    }
+    provide { std.sys.Host, sql.sqlite.Memory } { check_other_names()? }
+}
+fn check_other_names() needs { sql.Db } fails { sql.Error } {
+    open_blog()?
+    let post = get<FullPost, i64>(2)?
+    assert post == .Some(FullPost { heading: "two", views: 50, author: User { id: 1, name: "ada", bio: .Some("hi") }, thread: [
+        Remark { id: 1, parent: .None, answers: [Comment { id: 2, post_id: 2, parent_id: .Some(1), body: "thanks" }, Comment { id: 4, post_id: 2, parent_id: .Some(1), body: "agreed" }] },
+        Remark { id: 2, parent: .Some(Reply { body: "nice" }), answers: [] },
+        Remark { id: 4, parent: .Some(Reply { body: "nice" }), answers: [] },
+    ] })
+    assert find<User>().count()? == 3
 }

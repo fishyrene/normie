@@ -30,25 +30,32 @@ struct Receipt { item: Item, paid: bool }
 
 fn sku(code: str) -> Sku { Sku { code: code.clone() } }
 
+/// `text`, which is for SQLite, with PostgreSQL's words for bytes.
+fn run_script(text: str) needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(if on_postgres() { text.replace("BLOB", "BYTEA").replace("x'00ff'", "'\\x00ff'") } else { text.clone() })?
+}
+
 test "keys of the app's own types" {
-    provide { std.sys.Host, sql.sqlite.Memory } {
-        sql.exec_script("CREATE TABLE items(sku TEXT PRIMARY KEY, label BLOB); CREATE TABLE orders(id INTEGER PRIMARY KEY, item_sku TEXT NOT NULL, paid INTEGER NOT NULL); INSERT INTO items VALUES ('b-1', x'00ff'), ('a-1', NULL); INSERT INTO orders VALUES (1, 'b-1', 1), (2, 'a-1', 0), (3, 'b-1', 0)")?
-        assert find<Stock>().all()? == [
-            Stock { sku: sku("a-1"), orders: [Order { id: 2, item_sku: sku("a-1"), paid: false }] },
-            Stock { sku: sku("b-1"), orders: [Order { id: 1, item_sku: sku("b-1"), paid: true }, Order { id: 3, item_sku: sku("b-1"), paid: false }] },
-        ]
-        assert get<Receipt, i64>(1)? == .Some(Receipt { item: Item { sku: sku("b-1"), label: .Some([0, 255]) }, paid: true })
-        assert get<Item, Sku>(sku("a-1"))?.is_some()
-        assert find<Order>().filter(Order.c().item_sku.eq(sku("b-1"))).count()? == 2
-    }
+    provide { std.sys.Host, sql.sqlite.Memory } { check_own_keys()? }
+}
+fn check_own_keys() needs { sql.Db } fails { sql.Error } {
+    run_script("CREATE TABLE items(sku TEXT PRIMARY KEY, label BLOB); CREATE TABLE orders(id INTEGER PRIMARY KEY, item_sku TEXT NOT NULL, paid BOOLEAN NOT NULL); INSERT INTO items VALUES ('b-1', x'00ff'), ('a-1', NULL); INSERT INTO orders VALUES (1, 'b-1', TRUE), (2, 'a-1', FALSE), (3, 'b-1', FALSE)")?
+    assert find<Stock>().all()? == [
+        Stock { sku: sku("a-1"), orders: [Order { id: 2, item_sku: sku("a-1"), paid: false }] },
+        Stock { sku: sku("b-1"), orders: [Order { id: 1, item_sku: sku("b-1"), paid: true }, Order { id: 3, item_sku: sku("b-1"), paid: false }] },
+    ]
+    assert get<Receipt, i64>(1)? == .Some(Receipt { item: Item { sku: sku("b-1"), label: .Some([0, 255]) }, paid: true })
+    assert get<Item, Sku>(sku("a-1"))?.is_some()
+    assert find<Order>().filter(Order.c().item_sku.eq(sku("b-1"))).count()? == 2
 }
 
 test "a foreign key that points at nothing is an error, unless the shape allows it" {
-    provide { std.sys.Host, sql.sqlite.Memory } {
-        sql.exec_script("CREATE TABLE items(sku TEXT PRIMARY KEY, label BLOB); CREATE TABLE orders(id INTEGER PRIMARY KEY, item_sku TEXT NOT NULL, paid INTEGER NOT NULL); INSERT INTO orders VALUES (1, 'gone', 1)")?
-        assert (try find<Receipt>().all()) is .Err(.Decode)
-        assert find<Lenient>().all()? == [Lenient { item: .None }]
-    }
+    provide { std.sys.Host, sql.sqlite.Memory } { check_loose_keys()? }
+}
+fn check_loose_keys() needs { sql.Db } fails { sql.Error } {
+    run_script("CREATE TABLE items(sku TEXT PRIMARY KEY, label BLOB); CREATE TABLE orders(id INTEGER PRIMARY KEY, item_sku TEXT NOT NULL, paid BOOLEAN NOT NULL); INSERT INTO orders VALUES (1, 'gone', TRUE)")?
+    assert (try find<Receipt>().all()) is .Err(.Decode)
+    assert find<Lenient>().all()? == [Lenient { item: .None }]
 }
 @derive(normie.Shape, Eq, Show)
 @normie.Shape(of: Order.model)

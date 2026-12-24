@@ -1,0 +1,165 @@
+namespace normie.cli
+
+fn col(name: str, stored: str) -> normie.TableColumn { normie.TableColumn { name: name.clone(), stored: stored.clone(), optional: false, key: false, default: "", references: .None } }
+fn key(name: str, stored: str) -> normie.TableColumn { normie.TableColumn { key: true, ..col(name, stored) } }
+fn maybe(c: normie.TableColumn) -> normie.TableColumn { normie.TableColumn { optional: true, ..c.clone() } }
+fn with(c: normie.TableColumn, default: str) -> normie.TableColumn { normie.TableColumn { default: default.clone(), ..c.clone() } }
+fn to(c: normie.TableColumn, table: str, column: str, on_delete: str) -> normie.TableColumn {
+    normie.TableColumn { references: .Some(normie.Target { table: table.clone(), column: column.clone(), on_delete: on_delete.clone() }), ..c.clone() }
+}
+fn index(name: str, columns: [str], unique: bool) -> normie.Index { normie.Index { name: name.clone(), columns: [c.clone() for c in columns], unique } }
+fn table(name: str, columns: [normie.TableColumn], indexes: [normie.Index]) -> normie.Table {
+    normie.Table { name: name.clone(), columns: [c.clone() for c in columns], indexes: [i.clone() for i in indexes] }
+}
+fn tables(all: [normie.Table], database: sql.Dialect) -> normie.Schema { normie.Schema { tables: [t.clone() for t in all], ..normie.Schema.empty(database) } }
+
+test "names of structs and fields" {
+    let used: Set<str> = Set.new()
+    used.insert("Map")
+    let all: Vec<str> = [struct_name(t, mut used) for t in ["users", "user", "User", "USERS", "guild_settings", "categories", "boxes", "status", "news", "HTTPServers", "maps", "_", "2fa_codes", "x"]]
+    assert std.text.join(all, " ") == "User UserRow UserRow_2 Users GuildSetting Category Box Status News HttpServer Maps Table T2faCode X"
+    assert std.text.join([std.text.join(words(n), "_") for n in ["userID", "user_id", "guildIDs", "createdAt", "HTTPServer", "_id", "a__b", "ID", "x2Y"]], " ") == "user_id user_id guild_ids created_at http_server id a_b id x2_y"
+    assert std.text.join([singular(w) for w in ["addresses", "movies", "ties", "bus", "s", "caches", "witches", "people"]], " ") == "address movie tie bus s cache witch person"
+}
+
+test "defaults" {
+    assert plain_value("5", "i64") == "5" && plain_value("(5)", "i32") == "5" && plain_value("05", "i64") == "" && plain_value("5", "f64") == "" && plain_value("5.0", "f64") == "5.0"
+    assert plain_value("TRUE", "bool") == "true" && plain_value("1", "bool") == "" && plain_value("(now())", "str") == "" && plain_value("5", "str") == ""
+    assert plain_value("'it''s $5 \"new\"'", "str") == "\"it's $$$$5 \\\"new\\\"\""
+    assert is_wrapped("(now())") && !is_wrapped("(a) || (b)") && is_wrapped("((a) || (b))") && is_wrapped("(')')") && !is_wrapped("a")
+}
+
+test "models for the tables of SQLite" {
+    let made = models_for(tables([
+        table("users", [key("id", "INTEGER"), col("userID", "TEXT"), with(col("coins", "INTEGER"), "5"), with(maybe(col("vip", "INTEGER")), "TRUE"), maybe(col("price", "DECIMAL(10, 2)")), with(col("createdAt", "DATETIME"), "(CURRENT_TIMESTAMP)"), with(col("type", "TEXT"), "'it''s'"), maybe(col("icon", "BLOB"))], [index("sqlite_autoindex_users_1", ["userID"], true), index("by_coins", ["coins"], false)]),
+        table("posts", [key("id", "INTEGER"), to(col("author", "INTEGER"), "users", "id", "cascade"), maybe(to(col("author_id", "INTEGER"), "users", "id", "set null")), maybe(to(col("user_name", "TEXT"), "users", "userID", "")), maybe(to(col("odd", "TEXT"), "users", "id", ""))], [index("two", ["author", "id"], false), index("three", ["user_name", "odd", "id"], false)]),
+        table("purses", [col("guild", "TEXT"), col("user", "TEXT"), col("n", "INTEGER")], [index("sqlite_autoindex_purses_1", ["guild", "user"], true)]),
+        table("tags", [col("id", "TEXT"), key("name", "TEXT"), col("my name", "TEXT")], []),
+        table("logs", [key("id", "INTEGER")], []),
+        table("my logs", [key("id", "INTEGER")], []),
+        table("options", [key("user_id", "INTEGER"), col("id", "INTEGER")], []),
+        table("notes", [col("id", "TEXT")], []),
+    ], .Sqlite), ["logs"], ["shop", "Purse"])
+    assert made.names == ["User, for users", "Post, for posts", "Purses, for purses", "Tag, for tags", "Options, for options", "Note, for notes"]
+    assert made.left_out == ["the column my name of tags", "the table my logs"]
+    assert made.text == """
+@derive(normie.Model)
+@normie.Model(table: "users")
+struct User {
+    id: i64
+    @normie.Model(column: "userID", unique: true) user_id: str
+    @normie.Model(index: true) coins: i64 = 5
+    @normie.Model(default: "TRUE") vip: Option<bool>
+    price: Option<f64>
+    @normie.Model(column: "createdAt", default: "CURRENT_TIMESTAMP") created_at: str
+    type: str = "it's"
+    icon: Option<Vec<u8>>
+}
+
+/// Models can't say this, so the next migration drops it: three, an index on user_name, odd, id.
+@derive(normie.Model)
+@normie.Model(table: "posts")
+struct Post {
+    @normie.Model(index_with: "author") id: i64
+    @normie.Model(references: "users.id", back: "posts", on_delete: "cascade") author: i64
+    @normie.Model(references: "users.id", name: "author_id_row", back: "posts_by_author_id_row", on_delete: "set null") author_id: Option<i64>
+    @normie.Model(references: "users.userID", back: "posts_by_user_name") user_name: Option<str>
+    /// It points at users.id, which a model can only do with the same type, at a key or something unique.
+    odd: Option<str>
+}
+
+@derive(normie.Model)
+@normie.Model(table: "purses")
+struct Purses {
+    /// A model needs a key of one column, and the table has none. The next migration adds it.
+    id: i64
+    guild: str
+    @normie.Model(unique_with: "guild") user: str
+    n: i64
+}
+
+@derive(normie.Model)
+@normie.Model(table: "tags")
+struct Tag {
+    id: str
+    @normie.Model(key: true) name: str
+}
+
+@derive(normie.Model)
+@normie.Model(table: "options")
+struct Options {
+    @normie.Model(key: true) user_id: i64
+    id: i64
+}
+
+@derive(normie.Model)
+@normie.Model(table: "notes")
+struct Note {
+    /// A model needs a key of one column, and the table has none. The next migration adds it.
+    @normie.Model(key: true) row_id: i64
+    id: str
+}
+
+"""
+}
+
+test "models for the tables of PostgreSQL" {
+    let made = models_for(tables([
+        table("users", [key("id", "BIGINT"), with(col("token", "UUID"), "(gen_random_uuid())"), with(col("rating", "DOUBLE PRECISION"), "1.5"), with(col("ratio", "REAL"), "0.1"), with(maybe(col("tags", "TEXT[]")), "'{}'"), col("vip", "BOOLEAN"), col("small", "SMALLINT"), maybe(col("bytes", "BYTEA")), with(col("since", "TIMESTAMPTZ"), "(now())"), with(col("mood", "\"Mood\""), "'fine'")], [index("users_token_key", ["token"], true)]),
+        table("guilds", [normie.TableColumn { given: true, ..key("guild", "BIGINT") }, to(col("owner_id", "INTEGER"), "users", "id", ""), to(col("token", "UUID"), "users", "token", "")], []),
+        table("settings", [to(key("user_id", "BIGINT"), "users", "id", "cascade"), col("theme", "TEXT")], []),
+    ], .Postgres), [], [])
+    assert made.text == """
+@derive(normie.Model)
+@normie.Model(table: "users")
+struct User {
+    id: i64
+    @normie.Model(stored: "UUID", unique: true, default: "gen_random_uuid()") token: str
+    rating: f64 = 1.5
+    @normie.Model(default: "0.1") ratio: f32
+    @normie.Model(stored: "TEXT[]", default: "'{}'") tags: Option<str>
+    vip: bool
+    small: i16
+    bytes: Option<Vec<u8>>
+    @normie.Model(stored: "TIMESTAMPTZ", default: "now()") since: str
+    @normie.Model(stored: "\\"Mood\\"") mood: str = "fine"
+}
+
+@derive(normie.Model)
+@normie.Model(table: "guilds")
+struct Guild {
+    @normie.Model(key: true, given: true) guild: i64
+    @normie.Model(stored: "INTEGER", references: "users.id", back: "guilds") owner_id: i64
+    @normie.Model(stored: "UUID", references: "users.token", back: "guilds_by_token") token: str
+}
+
+@derive(normie.Model)
+@normie.Model(table: "settings")
+struct Setting {
+    @normie.Model(key: true, references: "users.id", back: "settings", on_delete: "cascade") user_id: i64
+    theme: str
+}
+
+"""
+}
+
+test "what a package has already" {
+    let there = Source { tables: [], types: [] }
+    read_source("""
+namespace shop
+
+@derive(normie.Model, Eq)
+@normie.Model(table: "users")
+pub struct User {
+    @normie.Model(default: "now()") since: str
+}
+// @normie.Model(table: "old")
+// struct Old {}
+@normie.Model(
+    table: "posts"
+)
+struct shop.Post { id: i64 }
+enum Color<T> { A(T) }
+""", mut there)
+    assert there.tables == ["users", "posts"] && there.types == ["User", "shop", "Post", "Color"]
+}

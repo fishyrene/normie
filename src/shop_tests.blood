@@ -26,6 +26,11 @@ struct Member {
 struct Ticket { id: u32, seat: Option<i64> }
 
 fn open_shop() needs { sql.Db } fails { sql.Error } {
+    if on_postgres() {
+        make_tables([Purse.model(), Member.model(), Ticket.model()])?
+        sql.exec_script("CREATE UNIQUE INDEX one_purse ON purses(shop, user_id); CREATE UNIQUE INDEX one_seat ON tickets(seat)")?
+        return
+    }
     sql.exec_script("CREATE TABLE purses(id INTEGER PRIMARY KEY, shop TEXT NOT NULL, user_id INTEGER NOT NULL, coins INTEGER NOT NULL, openedOn TEXT NOT NULL DEFAULT 'today', note TEXT, UNIQUE(shop, user_id)); CREATE TABLE members(member INTEGER PRIMARY KEY, vip INTEGER NOT NULL, motto TEXT NOT NULL); CREATE TABLE tickets(id INTEGER PRIMARY KEY, seat INTEGER UNIQUE)")?
 }
 fn new_purse(shop: str, user_id: u64, coins: i64) -> Purse.New { Purse.New { shop: shop.clone(), user_id, coins } }

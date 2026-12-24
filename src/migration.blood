@@ -1,7 +1,7 @@
 /// Running migrations.
 namespace normie
 
-/// One change to the tables. `normie.migration_command` writes these.
+/// One change to the tables. The command `normie migrate` writes these.
 ///
 /// They have a type of their own because only `normie.migrate` runs them safely.
 @derive(Eq, Show)
@@ -9,6 +9,8 @@ pub struct Migration {
     pub version: i64,
     pub name: str,
     pub up: str,
+    /// The database that the SQL is for. On another one it doesn't run.
+    pub database: sql.Dialect = .Sqlite,
 }
 
 /// Brings the tables up to date, and says how many migrations it ran. Those that ran before are
@@ -19,11 +21,28 @@ pub struct Migration {
 /// ```
 ///
 /// All of them work or none does. Afterwards no foreign key may point at nothing: that fails with
-/// `ForeignKeyViolation`. A migration that was changed after it ran fails with `MigrationMismatch`.
-/// It has a transaction of its own, so inside another one it fails with `Transaction`.
+/// `ForeignKeyViolation`. A migration that was changed after it ran fails with `MigrationMismatch`,
+/// and one for another database with `Usage`. It has a transaction of its own, so inside another one
+/// it fails with `Transaction` on SQLite.
+///
+/// Several programs may do this at once on PostgreSQL: the others wait until the first is done.
 pub fn migrate(migrations: [Migration]) -> u64 needs { sql.Db } fails { sql.Error } {
-    if sql.Db.dialect() != .Sqlite { fail .Usage }
+    let database = sql.Db.dialect()
+    for m in migrations { if m.database != database { fail .Usage } }
     let steps: Vec<sql.Migration> = [sql.Migration { version: m.version, name: m.name.clone(), up: m.up.clone() } for m in migrations]
+    match database {
+        .Sqlite => migrate_sqlite(steps)?
+        .Postgres => sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+            let _ = run_query(.Returning, sql"SELECT pg_advisory_xact_lock($MIGRATION_LOCK)")?
+            sql.migrate(steps)?
+        } }?
+        _ => fail .Usage
+    }
+}
+/// "normie", as a number. It has to be the same in every program.
+priv const MIGRATION_LOCK: i64 = 0x6e6f726d6965
+
+priv fn migrate_sqlite(steps: Vec<sql.Migration>) -> u64 needs { sql.Db } fails { sql.Error } {
     // Changing a table may mean to drop it and put a new one in its place. With foreign keys on, that
     // would delete the rows that point at it, or empty their columns.
     let were_on = foreign_keys()?

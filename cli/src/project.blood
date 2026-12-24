@@ -32,10 +32,17 @@ fn read_file(place: str) -> str needs { std.sys.Fs } fails { Halt, std.sys.IoErr
 const QUOTE: u8 = '"'
 const BACKSLASH: u8 = '\\'
 
-/// The text after `key:` right inside `Package { .. }`, and not in one of its `Dep`s.
-fn manifest_text(text: str, key: str) -> Option<str> {
+/// One `key: "text"` in a manifest.
+priv struct Said {
+    /// What it is in: `deps`, or nothing right inside `Package { .. }`.
+    part: str,
+    key: str,
+    text: str,
+}
+priv fn manifest_says(text: str) -> Vec<Said> {
+    let out: Vec<Said> = []
     let depth: u64 = 0
-    let word = ""
+    let (part, word) = ("", "")
     let named = false
     let i: u64 = 0
     while i < text.len() {
@@ -43,8 +50,8 @@ fn manifest_text(text: str, key: str) -> Option<str> {
         if b == QUOTE {
             let end = i + 1
             while end < text.len() && text.byte(end) != QUOTE { end += if text.byte(end) == BACKSLASH { 2 } else { 1 } }
-            if end >= text.len() { return .None }
-            if named && depth == 1 && word == key { return .Some(text[i + 1..end].clone()) }
+            if end >= text.len() { return out }
+            if named && depth > 0 { out.push(Said { part: if depth == 1 { "" } else { part.clone() }, key: word.clone(), text: text[i + 1..end].clone() }) }
             named = false
             i = end + 1
             continue
@@ -62,11 +69,24 @@ fn manifest_text(text: str, key: str) -> Option<str> {
             '/' => { if i < text.len() && text.byte(i) == b { i = (try text.find_from("\n", i)).ok() ?? text.len() } }
             '{' | '[' | '(' => depth += 1
             '}' | ']' | ')' => depth = depth.saturating_sub(1)
-            ':' => named = true
+            ':' => {
+                named = true
+                if depth == 1 { part = word.clone() }
+            }
             _ => {}
         }
     }
+    out
+}
+/// The text after `key:` right inside `Package { .. }`, and not in one of its `Dep`s.
+fn manifest_text(text: str, key: str) -> Option<str> {
+    for s in manifest_says(text) { if s.part.is_empty() && s.key == key { return .Some(s.text.clone()) } }
     .None
+}
+/// Whether the package depends on `name`, for more than its tests.
+fn manifest_uses(text: str, name: str) -> bool {
+    for s in manifest_says(text) { if s.part == "deps" && s.key == "name" && s.text == name { return true } }
+    false
 }
 fn in_word(b: u8) -> bool {
     let line: u8 = '_'
@@ -78,14 +98,14 @@ struct Callers { callers: Vec<Caller> }
 @derive(std.Json)
 struct Caller { name: str, file: str, line: u64 }
 
-/// The models of the package, as they are written in Blood: `shop.Purse`.
+/// The models of the package, as they are written in Blood: `shop.Purse`. There may be none.
 fn find_models(p: Project) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Halt, std.sys.IoError } {
     let said = ask_blood(p, ["--json", "show", "--callers", "--kind", "impls", "normie.Model"])?
     let found = std.json.decode<Callers>(said.stdout) catch { std.json.Bad { .. } => {
         let plain = ask_blood(p, ["show", "--callers", "--kind", "impls", "normie.Model"])?
         let why = "${plain.stdout}${plain.stderr}"
         if why.contains("unbound_name: normie.") { fail Halt { why: "${p.name} doesn't use normie yet: its package.blood needs a Dep for it." } }
-        if why.contains("not found") { fail Halt { why: "${p.name} has no models yet: structs with @derive(normie.Model)." } }
+        if why.contains("not found") { return [] }
         fail Halt { why: "Blood can't read ${p.name}:\n\n${why.trim()}" }
     } }
     let top = top_of(p.root)?
@@ -94,7 +114,6 @@ fn find_models(p: Project) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fai
         if is_test(c.file) || home_of(std.path.join(top, c.file))? != p.root { continue }
         mine.push(Caller { name: c.name.replace("Model_for_", ""), file: c.file.clone(), line: c.line })
     }
-    if mine.is_empty() { fail Halt { why: "${p.name} has no models yet: structs with @derive(normie.Model)." } }
     mine.sort_by { a, b => if a.file == b.file { a.line.cmp(b.line) } else { a.file.cmp(b.file) } }
     [c.name.clone() for c in mine]
 }
@@ -118,14 +137,19 @@ fn nearest(place: str, name: str) -> Option<str> needs { std.sys.Fs } fails { st
 
 const PROBE: str = "normie_probe_tests.blood"
 
-/// The tables of the package's models. Only Blood can work out what a model says, so this has it run
-/// a test that prints them. The rest of the package may be in the middle of a change: Blood checks no
-/// more than what the test needs.
+fn read_models(p: Project, database: sql.Dialect) -> normie.Schema needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Halt, std.sys.IoError } {
+    std.sys.Stdio.eprintln("Looking at the models of ${p.name}...")
+    let .Some(tables) = look_at_models(p, database)? else { fail Halt { why: "${p.name} has no models yet: structs with @derive(normie.Model)." } }
+    tables
+}
+
+/// The tables of the package's models, if it has any. Only Blood can work out what a model says, so
+/// this has it run a test that prints them. The rest of the package may be in the middle of a change:
+/// Blood checks no more than what the test needs.
 ///
 /// `MIGRATIONS` has to exist for that, even if it's empty: the program may use it before the first
 /// migration is there, and Blood reads nothing of a program with a name that means nothing.
-fn read_models(p: Project) -> normie.Schema needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Halt, std.sys.IoError } {
-    std.sys.Stdio.eprintln("Looking at the models of ${p.name}...")
+fn look_at_models(p: Project, database: sql.Dialect) -> Option<normie.Schema> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Halt, std.sys.IoError } {
     let folder = std.path.join(p.root, p.folder)
     let (list, probe) = (p.at("all.blood"), p.at(PROBE))
     let (new_folder, new_list) = (!std.sys.Fs.exists(folder)?, !std.sys.Fs.exists(list)?)
@@ -134,21 +158,22 @@ fn read_models(p: Project) -> normie.Schema needs { std.sys.Clock, std.sys.Fs, s
     if new_list { std.sys.write_text(list, list_file(p.name, []))? }
     defer { if new_list { clean_up(list) } }
     let models = find_models(p)?
-    std.sys.write_text(probe, probe_file(p.name, models, "${std.sys.Clock.now()}"))?
+    if models.is_empty() { return .None }
+    std.sys.write_text(probe, probe_file(p.name, models, database, "${std.sys.Clock.now()}"))?
     defer { clean_up(probe) }
-    schema_in(p, ask_blood(p, ["test", "${p.folder}/$PROBE", "--show-output"])?)?
+    .Some(schema_in(p, ask_blood(p, ["test", "${p.folder}/$PROBE", "--show-output"])?)?)
 }
 fn clean_up(place: str) needs { std.sys.Fs } { let _: Option<()> = try std.sys.Fs.remove(place) }
 
 /// The number makes Blood run it again: it doesn't repeat a test that passed.
-fn probe_file(name: str, models: Vec<str>, number: str) -> str {
+fn probe_file(name: str, models: Vec<str>, database: sql.Dialect, number: str) -> str {
     let all: Vec<str> = ["$m.model()" for m in models]
     """
 /// Written by normie, which deletes it again.
 namespace $name
 
 test "normie reads the models $number" {
-    let text = match try normie.schema_of([${std.text.join(all, ", ")}]) {
+    let text = match try normie.schema_of([${std.text.join(all, ", ")}]${if database == .Postgres { ", .Postgres" } else { "" }}) {
         .Ok(s) => "<<normie ${"$$"}{std.json.encode(s)} normie>>"
         .Err(e) => "<<unfit ${"$$"}{std.text.join(e.why, "\\n  ")} unfit>>"
     }
@@ -162,15 +187,15 @@ fn schema_in(p: Project, said: std.sys.Output) -> normie.Schema fails { Halt } {
     let all = "${said.stdout}\n${said.stderr}"
     if between(all, "<<unfit ", " unfit>>") is .Some(why) { fail Halt { why: "These models can't be tables:\n  $why" } }
     let .Some(text) = between(all, "<<normie ", " normie>>") else {
-        if all.contains("normie.schema_of is not bound") { fail Halt { why: "The normie that ${p.name} uses is older than this command. Run `blood pkg update normie`." } }
+        if all.contains("normie.schema_of is not bound") || all.contains("argument_arity_mismatch") && all.contains("normie.schema_of(") { fail Halt { why: "The normie that ${p.name} uses is older than this command. Run `blood pkg update normie`." } }
         fail Halt { why: "Blood can't read the models:\n\n${all.trim()}" }
     }
     std.json.decode<normie.Schema>(text) catch { std.json.Bad { .. } => fail Halt { why: "The normie that ${p.name} uses is another version than this command. Update both." } }
 }
 fn between(text: str, start: str, end: str) -> Option<str> {
-    let from = text.find(start) catch { std.NotFound {} => return .None }
+    let from = (text.find(start) catch { std.NotFound {} => return .None }) + start.len()
     let to = text.find_from(end, from) catch { std.NotFound {} => return .None }
-    .Some(text[from + start.len()..to].clone())
+    .Some(text[from..to].clone())
 }
 
 fn ask_blood(p: Project, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Halt, std.sys.IoError } {

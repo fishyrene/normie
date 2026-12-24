@@ -123,7 +123,7 @@ priv fn load_kid(branch: Branch, parents: Vec<sql.Record>) -> Kid needs { sql.Db
     let start: u64 = 0
     while start < wanted.len() {
         let end = std.num.min(start + BATCH, wanted.len())
-        for row in move run_query(.Query, matching(branch, wanted, start, end))? {
+        for row in move run_query(.Query, matching(sql.Db.dialect(), branch, wanted, start, end))? {
             // The group goes last, after what the shape reads.
             let .Int(group) = row.vals[row.vals.len() - 1] else { fail .Internal }
             groups[group.to_u64()].push(rows.len())
@@ -139,12 +139,17 @@ priv fn load_kid(branch: Branch, parents: Vec<sql.Record>) -> Kid needs { sql.Db
 /// The database says which value a row goes with, as only it knows what equals what in that column:
 /// the text `5` and the number, or `Ada` and `ADA`. It's a join because `IN (...)` compares every row
 /// of the table with every value in Blood's SQLite, even when there is an index.
-priv fn matching(branch: Branch, wanted: Vec<sql.Val>, start: u64, end: u64) -> sql.Query {
+priv fn matching(database: sql.Dialect, branch: Branch, wanted: Vec<sql.Val>, start: u64, end: u64) -> sql.Query {
     let table = branch.plan.table
     let columns: Vec<sql.Query> = [sql"${normie.internal.typed_column<()>(table, c)}" for c in branch.plan.columns]
     let values: Vec<sql.Query> = [sql"(${i.to_i64()}, ${wanted[i]})" for i in start..end]
     let to = normie.internal.typed_column<()>(table, branch.to)
     let key = normie.internal.typed_column<()>(table, branch.plan.key)
+    if database == .Postgres {
+        // It takes values for text, even next to a UUID, unless one in the list has the column's type.
+        // This one is NULL, which matches nothing.
+        values.push(sql"(-1, (SELECT $to FROM ${sql.ident(table)} WHERE FALSE))")
+    }
     sql"WITH normie_wanted(place, val) AS (VALUES ${sql.join_queries(values, ", ")}) SELECT ${sql.join_queries(columns, ", ")}, normie_wanted.place FROM normie_wanted JOIN ${sql.ident(table)} ON $to = normie_wanted.val ORDER BY $key"
 }
 

@@ -1,0 +1,325 @@
+/// Changes to tables, as SQL for PostgreSQL.
+namespace normie
+
+/// How to get from `old` to `new` in PostgreSQL.
+///
+/// It changes tables where they are, so no rows are copied. A foreign key leaves first when it goes,
+/// or when what it points at changes, and comes back at the end.
+priv fn postgres_steps(old: Schema, new: Schema, answers: Answers) -> Vec<Step> {
+    let (now, renames) = after_renames(old, new, answers)
+    let out = rename_steps(old, renames)
+    let change = Moving { now: now.clone(), new: new.clone(), indexes: renamed_indexes(now, new), made: [] }
+    for t in now.tables {
+        for c in t.columns {
+            if c.references is .Some(there) && change.has_to_leave(t, c, there) {
+                out.push(Step { what: "", sql: "ALTER TABLE ${quoted(t.name)} DROP CONSTRAINT ${quoted(foreign_key_name(t.name, c.name))};" })
+            }
+        }
+    }
+    for t in now.tables {
+        if new.find(t.name).is_none() { out.push(Step { what: "- table ${t.name}, and every row in it", sql: "-- Deletes every row of ${t.name}.\nDROP TABLE ${quoted(t.name)};" }) }
+    }
+    // Before anything is made: the names of indexes are taken in the whole schema.
+    for t in change.changed() {
+        for i in (now.find(t.name) ?? t).indexes {
+            if !t.indexes.contains(i) && change.indexes.lookup(i.name).is_none() { out.push(Step { what: "- index ${i.name}", sql: drop_index(t.name, i) }) }
+        }
+    }
+    for t in change.changed() {
+        for i in (now.find(t.name) ?? t).indexes {
+            if change.indexes.lookup(i.name) is .Some(name) { out.push(Step { what: "~ index ${i.name} is called $name now", sql: "ALTER INDEX ${quoted(i.name)} RENAME TO ${quoted(name)};" }) }
+        }
+    }
+
+    // A table goes after those that it points at, where that's possible.
+    let later: Vec<Step> = []
+    let waiting: Vec<Table> = [t.clone() for t in new.tables if change.is_new(t.name)]
+    while !waiting.is_empty() {
+        let next: u64 = 0
+        for i in 0..waiting.len() {
+            if change.waits_for(waiting[waiting.len() - 1 - i]) == 0 { next = waiting.len() - 1 - i }
+        }
+        let t = waiting[next].clone()
+        waiting = [w.clone() for w in waiting if w.name != t.name]
+        let sql = change.create(t, mut later)
+        change.made.push(t.name.clone())
+        out.push(if now.find(t.name).is_none() { Step { what: "+ table ${t.name}", sql } } else {
+            Step { what: "~ table ${t.name} starts again, without its rows", sql: "-- Nothing in ${t.name} stays, so this deletes every row of it.\nDROP TABLE ${quoted(t.name)};\n$sql" }
+        })
+    }
+    for t in change.changed() {
+        if now.find(t.name) is .Some(before) { change.alter(before, t, answers, mut out, mut later) }
+    }
+    for s in later { out.push(s.clone()) }
+    out
+}
+
+/// Two schemas, once everything has its new name.
+priv struct Moving {
+    now: Schema,
+    new: Schema,
+    /// Indexes that only get another name, from the old one to that.
+    indexes: Map<str, str>,
+    /// The new tables that are there already.
+    made: Vec<str>,
+}
+
+/// Whether a table has to be made: it's new, or nothing in it stays.
+priv fn Moving.is_new(m: Moving, table: str) -> bool {
+    let (.Some(before), .Some(after)) = (m.now.find(table), m.new.find(table)) else { return m.now.find(table).is_none() }
+    !shares_columns(before, after)
+}
+priv fn Moving.changed(m: Moving) -> Vec<Table> { [t.clone() for t in m.new.tables if !m.is_new(t.name)] }
+
+/// Whether a column that foreign keys point at stays as it is, and unique all the way.
+priv fn Moving.is_steady(m: Moving, there: Target) -> bool {
+    if m.is_new(there.table) { return false }
+    let (.Some(before), .Some(after)) = (m.now.find(there.table), m.new.find(there.table)) else { return false }
+    let (.Some(was), .Some(c)) = (before.find(there.column), after.find(there.column)) else { return false }
+    if was.stored != c.stored || was.key != c.key { return false }
+    if c.key { return true }
+    for i in before.indexes {
+        if i.unique && i.columns == [there.column.clone()] && (after.indexes.contains(i) || m.indexes.contains(i.name)) { return true }
+    }
+    false
+}
+/// Whether a foreign key can point there by now.
+priv fn Moving.is_ready(m: Moving, from: str, there: Target) -> bool { there.table == from && m.is_new(from) || m.made.contains(there.table) || m.is_steady(there) }
+
+priv fn Moving.has_to_leave(m: Moving, t: Table, c: TableColumn, there: Target) -> bool {
+    let after: Option<TableColumn> = if m.is_new(t.name) { .None } else { (m.new.find(t.name) ?? t).find(c.name) }
+    if after is .Some(next) && next.references == c.references && next.stored == c.stored { return !m.is_steady(there) }
+    // It goes with its column or its table, unless what it points at goes before.
+    let with_table = there.table == t.name && (m.is_new(t.name) || m.new.find(t.name).is_none())
+    after.is_some() || !with_table && !m.is_steady(there)
+}
+/// Whether the foreign key of `c` was there before and didn't have to leave.
+priv fn Moving.stayed(m: Moving, t: Table, c: TableColumn) -> bool {
+    let .Some(before) = m.now.find(t.name) else { return false }
+    let .Some(was) = before.find(c.name) else { return false }
+    let .Some(there) = was.references else { return false }
+    !m.is_new(t.name) && !m.has_to_leave(before, was, there)
+}
+
+/// How many of the tables that `t` points at aren't there yet.
+priv fn Moving.waits_for(m: Moving, t: Table) -> u64 {
+    let n: u64 = 0
+    for c in t.columns {
+        if c.references is .Some(there) && !m.is_ready(t.name, there) { n += 1 }
+    }
+    n
+}
+
+/// Makes `t` and its indexes. Foreign keys that can't be there yet go in `later`.
+priv fn Moving.create(m: Moving, t: Table, mut later: Vec<Step>) -> str {
+    let lines: Vec<str> = []
+    for c in t.columns { lines.push("    ${m.column(t, c, mut later)}") }
+    let out: Vec<str> = ["CREATE TABLE ${quoted(t.name)} (\n${std.text.join(lines, ",\n")}\n);"]
+    for i in t.indexes { out.push(create_index(t.name, i)) }
+    std.text.join(out, "\n")
+}
+/// A column as `CREATE TABLE` and `ADD COLUMN` take it.
+priv fn Moving.column(m: Moving, t: Table, c: TableColumn, mut later: Vec<Step>) -> str {
+    let out = "${quoted(c.name)} ${c.stored}"
+    if is_numbered(c, true) { out.push(" GENERATED BY DEFAULT AS IDENTITY") } else if !c.optional && !c.key { out.push(" NOT NULL") }
+    if c.key && m.is_new(t.name) { out.push(" PRIMARY KEY") }
+    if !c.default.is_empty() { out.push(" DEFAULT ${c.default}") }
+    if c.references is .Some(there) {
+        let name = "${t.name}_${c.name}_fkey"
+        if m.is_ready(t.name, there) {
+            // PostgreSQL gives it this name by itself, but cuts a long one in its own way.
+            if foreign_key_name(t.name, c.name) != name { out.push(" CONSTRAINT ${quoted(foreign_key_name(t.name, c.name))}") }
+            out.push(points_at(there))
+        } else { later.push(add_foreign_key(t.name, c, there)) }
+    }
+    out
+}
+priv fn points_at(there: Target) -> str {
+    let then = match there.on_delete {
+        "cascade" => " ON DELETE CASCADE"
+        "set null" => " ON DELETE SET NULL"
+        _ => ""
+    }
+    " REFERENCES ${quoted(there.table)}(${quoted(there.column)})$then"
+}
+priv fn add_foreign_key(table: str, c: TableColumn, there: Target) -> Step {
+    Step { what: "", sql: "ALTER TABLE ${quoted(table)} ADD CONSTRAINT ${quoted(foreign_key_name(table, c.name))} FOREIGN KEY (${quoted(c.name)})${points_at(there)};" }
+}
+
+/// Changes a table that has rows.
+priv fn Moving.alter(m: Moving, before: Table, t: Table, answers: Answers, mut out: Vec<Step>, mut later: Vec<Step>) {
+    let table = "ALTER TABLE ${quoted(t.name)}"
+    let lines: Vec<str> = []
+    let sql: Vec<str> = []
+    let key = key_of(t)
+    let other_key = key_of(before) != key
+    if other_key && !key_of(before).is_empty() { sql.push("$table DROP CONSTRAINT ${quoted(primary_key_name(t.name))};") }
+    // What new columns get may come from columns that go, so those are last.
+    for c in t.columns {
+        if before.find(c.name).is_some() { continue }
+        lines.push("+ ${t.name}.${c.name}")
+        if answers.to("value ${t.name}.${c.name}") is .Some(value) {
+            let empty = TableColumn { optional: true, key: false, references: .None, ..c.clone() }
+            sql.push("$table ADD COLUMN ${m.column(t, empty, mut later)};")
+            sql.push("UPDATE ${quoted(t.name)} SET ${quoted(c.name)} = $value;")
+            sql.push("$table ALTER COLUMN ${quoted(c.name)} SET NOT NULL;")
+            if c.references is .Some(there) { later.push(add_foreign_key(t.name, c, there)) }
+        } else { sql.push("$table ADD COLUMN ${m.column(t, c, mut later)};") }
+    }
+    for c in t.columns {
+        let .Some(was) = before.find(c.name) else { continue }
+        if was != c {
+            lines.push("~ ${t.name}.${c.name} ${std.text.join(differences(was, c), ", ")}")
+            change_column(t.name, was, c, answers, mut sql)
+        }
+        if c.references is .Some(there) && !m.stayed(t, c) { later.push(add_foreign_key(t.name, c, there)) }
+    }
+    for c in before.columns {
+        if t.find(c.name).is_some() { continue }
+        lines.push("- ${t.name}.${c.name}, and what is in it")
+        sql.push("-- Deletes what is in ${t.name}.${c.name}.\n$table DROP COLUMN ${quoted(c.name)};")
+    }
+    if other_key && !key.is_empty() { sql.push("$table ADD CONSTRAINT ${quoted(primary_key_name(t.name))} PRIMARY KEY (${quoted(key)});") }
+    for i in t.indexes {
+        let there = before.indexes.contains(i)
+        for old in before.indexes { if (m.indexes.lookup(old.name) ?? "") == i.name { there = true } }
+        if there { continue }
+        lines.push("+ index ${i.name}")
+        sql.push("${warning(before, i)}${create_index(t.name, i)}")
+    }
+    if !sql.is_empty() || !lines.is_empty() { out.push(Step { what: std.text.join(lines, "\n"), sql: std.text.join(sql, "\n") }) }
+}
+priv fn key_of(t: Table) -> str {
+    for c in t.columns { if c.key { return c.name.clone() } }
+    ""
+}
+
+priv fn change_column(table: str, was: TableColumn, c: TableColumn, answers: Answers, mut sql: Vec<str>) {
+    let cell = quoted(c.name)
+    let alter = "ALTER TABLE ${quoted(table)} ALTER COLUMN $cell"
+    let other_type = was.stored != c.stored
+    // Its default may not fit in the new type, even when the values do.
+    if !was.default.is_empty() && (other_type || c.default.is_empty()) { sql.push("$alter DROP DEFAULT;") }
+    if is_numbered(was, true) && !is_numbered(c, true) {
+        // In a table that somebody else made, it may be a `SERIAL`: that's a default.
+        sql.push("$alter DROP IDENTITY IF EXISTS;\n$alter DROP DEFAULT;")
+    }
+    if other_type {
+        let (value, note) = converted(cell, was.stored, c.stored)
+        if !note.is_empty() { sql.push("-- ${note.replace("%", "$table.${c.name}")}") }
+        sql.push("$alter TYPE ${c.stored} USING $value;")
+    }
+    if !c.default.is_empty() && (other_type || was.default != c.default) { sql.push("$alter SET DEFAULT ${c.default};") }
+    if was.optional && !c.optional {
+        let value = answers.to("value $table.${c.name}") ?? c.default
+        if value == DELETE_ROWS {
+            sql.push("-- Deletes the rows where $table.${c.name} is empty.\nDELETE FROM ${quoted(table)} WHERE $cell IS NULL;")
+        } else { sql.push("UPDATE ${quoted(table)} SET $cell = $value WHERE $cell IS NULL;") }
+        sql.push("$alter SET NOT NULL;")
+    }
+    if !was.optional && c.optional { sql.push("$alter DROP NOT NULL;") }
+    if is_numbered(c, true) && !is_numbered(was, true) {
+        sql.push("$alter ADD GENERATED BY DEFAULT AS IDENTITY;")
+        sql.push("SELECT setval(pg_get_serial_sequence('${quoted(table).replace("'", "''")}', '${c.name.replace("'", "''")}'), COALESCE(max($cell), 0) + 1, FALSE) FROM ${quoted(table)};")
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Sort { Whole, Real, Truth, Text, Bytes, Other }
+priv fn sort_of(stored: str) -> Sort {
+    match std.text.ascii_lower_str(stored) {
+        "smallint" | "integer" | "bigint" | "int" => .Whole
+        "real" | "double precision" | "numeric" => .Real
+        "boolean" => .Truth
+        "text" => .Text
+        "bytea" => .Bytes
+        _ => .Other
+    }
+}
+/// Which numbers go in which.
+priv fn size_of(stored: str) -> u64 {
+    match std.text.ascii_lower_str(stored) {
+        "smallint" | "real" => 1
+        "integer" | "int" | "double precision" => 2
+        _ => 3
+    }
+}
+/// `cell` in another type, and what to know about that. `%` there is the column.
+priv fn converted(cell: str, from: str, to: str) -> (str, str) {
+    let stops = "Look at %: it was $from. A row where that doesn't fit in $to stops the migration."
+    match (sort_of(from), sort_of(to)) {
+        (.Real, .Whole) => ("trunc($cell)::$to", "What is after the point in % goes.")
+        (.Whole, .Truth) | (.Real, .Truth) => ("$cell <> 0", "In %, 0 is false now, and everything else is true.")
+        (.Truth, .Whole) | (.Truth, .Real) => ("$cell::INTEGER::$to", "")
+        (.Whole, .Real) => ("$cell::$to", "")
+        (.Bytes, .Text) => ("convert_from($cell, 'UTF8')", stops)
+        (.Text, .Bytes) => ("convert_to($cell, 'UTF8')", "")
+        (_, .Text) => ("$cell::TEXT", "")
+        (.Whole, .Whole) | (.Real, .Real) => ("$cell::$to", if size_of(from) < size_of(to) { "" } else { stops })
+        (.Text, _) => ("$cell::$to", stops)
+        _ => ("$cell::TEXT::$to", stops)
+    }
+}
+
+/// Tables and columns under their new names. The names of constraints follow, as they are found by
+/// them from then on.
+priv fn rename_steps(old: Schema, renames: Vec<Rename>) -> Vec<Step> {
+    let out: Vec<Step> = []
+    // The columns of each table, still with their old names.
+    let was: Map<str, Table> = Map.new()
+    for t in old.tables { was.insert(t.name.clone(), t.clone()) }
+    for r in renames {
+        let sql: Vec<str> = []
+        if r.table.is_empty() {
+            let .Some(t) = was.lookup(r.from) else { continue }
+            sql.push("ALTER TABLE ${quoted(r.from)} RENAME TO ${quoted(r.to)};")
+            if !key_of(t).is_empty() && primary_key_name(r.from) != primary_key_name(r.to) { sql.push(rename_constraint(r.to, primary_key_name(r.from), primary_key_name(r.to))) }
+            for c in t.columns {
+                if c.references.is_some() { sql.push(rename_constraint(r.to, foreign_key_name(r.from, c.name), foreign_key_name(r.to, c.name))) }
+            }
+            was.insert(r.to.clone(), t)
+            out.push(Step { what: "~ ${r.from} is called ${r.to} now", sql: std.text.join(sql, "\n") })
+        } else {
+            sql.push("ALTER TABLE ${quoted(r.table)} RENAME COLUMN ${quoted(r.from)} TO ${quoted(r.to)};")
+            let column: Option<TableColumn> = match was.lookup(r.table) {
+                .Some(t) => t.find(r.from)
+                .None => .None
+            }
+            if column is .Some(c) && c.references.is_some() { sql.push(rename_constraint(r.table, foreign_key_name(r.table, r.from), foreign_key_name(r.table, r.to))) }
+            out.push(Step { what: "~ ${r.table}.${r.from} is called ${r.to} now", sql: std.text.join(sql, "\n") })
+        }
+    }
+    out
+}
+priv fn rename_constraint(table: str, from: str, to: str) -> str { "ALTER TABLE ${quoted(table)} RENAME CONSTRAINT ${quoted(from)} TO ${quoted(to)};" }
+
+/// Indexes that are the same but for their name, when the new one is free.
+priv fn renamed_indexes(now: Schema, new: Schema) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let taken: Set<str> = Set.new()
+    for t in now.tables { for i in t.indexes { taken.insert(i.name.clone()) } }
+    for t in new.tables {
+        let .Some(before) = now.find(t.name) else { continue }
+        if !shares_columns(before, t) { continue }
+        for i in before.indexes {
+            // The key of a table that somebody else made may have several columns. It has to make place.
+            if t.indexes.contains(i) || i.unique && i.name.ends_with("_pkey") { continue }
+            for next in t.indexes {
+                if next.columns == i.columns && next.unique == i.unique && !out.contains(i.name) && taken.insert(next.name.clone()) { out.insert(i.name.clone(), next.name.clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// A unique one may belong to a `UNIQUE` or a key inside the table. normie never makes those, but others
+/// do, and such an index only goes with it.
+priv fn drop_index(table: str, i: Index) -> str {
+    if !i.unique { return "DROP INDEX ${quoted(i.name)};" }
+    "ALTER TABLE ${quoted(table)} DROP CONSTRAINT IF EXISTS ${quoted(i.name)};\nDROP INDEX IF EXISTS ${quoted(i.name)};"
+}
+
+/// The names that PostgreSQL gives by itself.
+pub fn primary_key_name(table: str) -> str { "${table[0..table.floor_char_boundary(std.num.min(table.len(), LONGEST_NAME - 5))]}_pkey" }
+/// The same, unless it would be too long.
+pub fn foreign_key_name(table: str, column: str) -> str { short_name("${table}_${column}_fkey") }

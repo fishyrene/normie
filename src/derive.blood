@@ -143,8 +143,9 @@ priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
         let default = if plain is .Some(lit) { literal_sql(f.name, lit)? } else if sql_default.is_empty() { "" } else { "($sql_default)" }
         let stored = std.meta.attr_str(f.attrs, "stored", "")?
         let index = std.meta.attr_bool(f.attrs, "index")?
-        let unique_with = other_columns(s, f)?
-        if index || !default.is_empty() || !stored.is_empty() || !unique_with.is_empty() { made = quote { $details($made, $default, $stored, $index, $unique_with) } }
+        let unique_with = other_columns(s, f, "unique_with")?
+        let index_with = other_columns(s, f, "index_with")?
+        if index || own_key || !default.is_empty() || !stored.is_empty() || !unique_with.is_empty() || !index_with.is_empty() { made = quote { $details($made, $default, $stored, $index, $unique_with, $index_with, $own_key) } }
         columns.push(made)
 
         // What `create` may leave out has a default in `New`.
@@ -206,9 +207,9 @@ priv fn is_whole(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
     !(kind is .Bool | .F16 | .F32 | .F64)
 }
 
-/// The columns of the fields in `unique_with`, with commas.
-priv fn other_columns(s: std.meta.Schema, f: std.meta.Field) -> str fails { std.meta.Refused } {
-    let names = std.meta.attr_str(f.attrs, "unique_with", "")?
+/// The columns of the fields in `unique_with` or `index_with`, with commas.
+priv fn other_columns(s: std.meta.Schema, f: std.meta.Field, attr: str) -> str fails { std.meta.Refused } {
+    let names = std.meta.attr_str(f.attrs, attr, "")?
     let out: Vec<str> = []
     if names.is_empty() { return "" }
     for part in names.split(",") {
@@ -217,7 +218,7 @@ priv fn other_columns(s: std.meta.Schema, f: std.meta.Field) -> str fails { std.
         for other in s.fields() {
             if other.name == name && name != f.name { column = std.meta.attr_str(other.attrs, "column", other.name)? }
         }
-        if column.is_empty() { fail refused(f.name, "unique_with names other fields, and there is no $name") }
+        if column.is_empty() { fail refused(f.name, "$attr names other fields, and there is no $name") }
         out.push(column)
     }
     std.text.join(out, ",")

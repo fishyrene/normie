@@ -16,6 +16,8 @@ fn read_from(made: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio 
                 for i in t.indexes { out.push("  ${if i.unique { "unique" } else { "index" }} ${i.name} (${std.text.join(i.columns, ", ")})\n") }
             }
             for one in found.unknown { out.push("and $one\n") }
+            for one in found.broken { out.push("broken $one\n") }
+            if !found.broken.is_empty() { return out }
             // The migration changes nothing here, and makes the same in a new database.
             let start = normie.Migration { version: 1, name: "start", up: std.text.join(found.made, "\n") }
             let _ = normie.migrate([start.clone()])?
@@ -51,9 +53,9 @@ Users
   userID TEXT
   coins INTEGER optional = 5
   ratio REAL optional
-  price NUMERIC optional
+  price DECIMAL(10, 2) optional
   icon BLOB optional
-  createdAt NUMERIC = (CURRENT_TIMESTAMP)
+  createdAt DATETIME = (CURRENT_TIMESTAMP)
   vip INTEGER optional = FALSE
   motto TEXT optional = 'it''s'
   unique sqlite_autoindex_Users_1 (userID)
@@ -98,25 +100,59 @@ CREATE INDEX some_a ON a (x) WHERE x IS NOT NULL
 ;;
 CREATE VIRTUAL TABLE notes USING fts5(body)
 ;;
+CREATE TABLE "my table" (x TEXT PRIMARY KEY)
+;;
+CREATE TABLE c (x TEXT REFERENCES "my table" (x))
+;;
 CREATE TABLE b (id INTEGER PRIMARY KEY AUTOINCREMENT, "check" TEXT COLLATE NOCASE DEFAULT 'strict', y ANY CHECK (y <> 'generated')) STRICT
 """)? == """
 a
   x TEXT optional
+c
+  x TEXT optional
 b
   id INTEGER key
   check TEXT optional = 'strict'
-  y NUMERIC optional
+  y ANY optional
 and the index some_a
 and the virtual table notes
+and the table my table: a model has no names like that
 and AUTOINCREMENT in b
 and COLLATE in b
 and CHECK in b
 and STRICT in b
 and the view all_a
 and the trigger no_a
+and the foreign key from c to my table
 
 """
-    assert read_from("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")?.starts_with("HALT This database has migrations from sql.migrate")
+    assert read_from("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")?.starts_with("HALT This database has a table schema_migrations already")
+    }
+}
+
+test "it finds foreign keys that point at nothing" {
+    provide { std.sys.Host } {
+    assert read_from("""
+CREATE TABLE a (id INTEGER PRIMARY KEY, x TEXT)
+;;
+CREATE TABLE b (a INT REFERENCES a (id), other INT REFERENCES a (id))
+;;
+CREATE TABLE c (x TEXT REFERENCES a (x))
+;;
+CREATE TABLE d (a INT REFERENCES a (id))
+;;
+PRAGMA foreign_keys = OFF
+;;
+INSERT INTO a VALUES (1, 'x')
+;;
+INSERT INTO b VALUES (1, 2), (3, NULL), (NULL, 1)
+;;
+INSERT INTO d VALUES (1), (5)
+""")?.contains("""
+broken b: 2 rows without the row of a that they point at
+broken c: what a foreign key of it points at isn't a key, or isn't there
+broken d: 1 row without the row of a that it points at
+""")
     }
 }
 
@@ -128,6 +164,10 @@ test "it writes the start of a database that is there" {
         provide { sql.sqlite.Open(file, .{}) } { let _ = sql.Db.run(.Auto, .Exec, "CREATE TABLE t (x TEXT)", [], 0)? }
         let before = std.sys.Fs.read(file)?
         let p = Project { root: dir.path(), name: "app", folder: "db" }
+        std.sys.write_text(dir.join("package.blood")?, "Package { name: \"app\", deps: [Dep { name: \"sql.pg\" }] }")?
+        let other: Option<()> = provide { std.sys.Stdio.Capture } { try adopt(p, file) }
+        assert other.is_none()
+        std.sys.write_text(dir.join("package.blood")?, "Package { name: \"app\" }")?
         let first: Option<()> = provide { std.sys.Stdio.Capture } { try adopt(p, file) }
         assert first.is_some()
         assert std.sys.Fs.read_text(p.at("0001_start.blood"))?.contains("CREATE TABLE IF NOT EXISTS t (x TEXT);")
@@ -142,4 +182,12 @@ test "it writes the start of a database that is there" {
             assert found is .None
         }
     }
+}
+
+test "defaults that others wrote" {
+    let as_int: Vec<str> = [default_of(d, "INTEGER") for d in ["5", "'5'", "-1", "NULL", "", "true", "(1 + 1)", "abs(-1)", "(a) || (b)"]]
+    assert std.text.join(as_int, " | ") == "5 | 5 | -1 |  |  | TRUE | (1 + 1) | (abs(-1)) | ((a) || (b))"
+    let as_text: Vec<str> = [default_of(d, "TEXT") for d in ["5", "'it''s'", "\"it's\"", "CURRENT_TIMESTAMP", "'a' || 'b'"]]
+    assert std.text.join(as_text, " | ") == "'5' | 'it''s' | 'it''s' | (CURRENT_TIMESTAMP) | ('a' || 'b')"
+    assert default_of("5", "REAL") == "5.0" && default_of("0", "BOOLEAN") == "FALSE" && default_of("'1'", "BOOLEAN") == "TRUE" && default_of("5", "DECIMAL(10, 2)") == "5"
 }

@@ -5,6 +5,8 @@ namespace normie
 pub struct Schema {
     /// Of the format, not of the tables.
     pub version: u64,
+    /// `sqlite` or `postgres`. Their types have other names, and so do their ways to change a table.
+    pub database: str = "sqlite",
     pub tables: Vec<Table>,
 }
 @derive(std.Json, Eq, Show)
@@ -16,13 +18,15 @@ pub struct Table {
 @derive(std.Json, Eq, Show)
 pub struct TableColumn {
     pub name: str,
-    /// Its type: `INTEGER`.
+    /// Its type there: `INTEGER`.
     pub stored: str,
     pub optional: bool,
     pub key: bool,
     /// As SQL, or empty.
     pub default: str,
     pub references: Option<Target>,
+    /// A key that PostgreSQL doesn't number. SQLite always does.
+    pub given: bool = false,
 }
 @derive(std.Json, Eq, Show)
 pub struct Target {
@@ -41,7 +45,10 @@ pub struct Index {
 
 pub const SCHEMA_VERSION: u64 = 1
 
-pub fn Schema.empty() -> Schema { Schema { version: SCHEMA_VERSION, tables: [] } }
+pub fn Schema.empty(database: sql.Dialect = .Sqlite) -> Schema { Schema { version: SCHEMA_VERSION, database: name_of(database), tables: [] } }
+priv fn name_of(database: sql.Dialect) -> str { if database == .Postgres { "postgres" } else { "sqlite" } }
+/// The tables are for PostgreSQL.
+pub fn Schema.is_postgres(s: Schema) -> bool { s.database == "postgres" }
 pub fn Schema.find(s: Schema, name: str) -> Option<Table> {
     for t in s.tables { if t.name == name { return .Some(t.clone()) } }
     .None
@@ -55,16 +62,20 @@ pub fn Table.find(t: Table, name: str) -> Option<TableColumn> {
 @derive(Eq, Show)
 pub struct Unfit { pub why: Vec<str> }
 
-/// The tables of `models`.
-pub fn schema_of(models: [ModelInfo]) -> Schema fails { Unfit } {
+/// The tables of `models` in SQLite, or in PostgreSQL with `.Postgres`.
+pub fn schema_of(models: [ModelInfo], database: sql.Dialect = .Sqlite) -> Schema fails { Unfit } {
+    if !(database is .Sqlite | .Postgres) { fail Unfit { why: ["normie knows SQLite and PostgreSQL, and not $database"] } }
+    let postgres = database == .Postgres
     let wrong: Vec<str> = []
     let tables: Vec<Table> = []
     let index_names: Set<str> = Set.new()
     for m in models {
         if has_table(tables, m.table) { wrong.push("${m.path}: another model has the table ${m.table} already") }
+        if postgres && m.table.len() > LONGEST_NAME { wrong.push("${m.path}: a name in PostgreSQL has $LONGEST_NAME characters at most, and ${m.table} has more") }
         let columns: Vec<TableColumn> = []
         for c in m.columns {
-            let stored = if c.stored.is_empty() { usual_type(c.kind) } else { c.stored.clone() }
+            if postgres && c.column.len() > LONGEST_NAME { wrong.push("${m.path}: a name in PostgreSQL has $LONGEST_NAME characters at most, and ${c.column} has more") }
+            let stored = if !c.stored.is_empty() { c.stored.clone() } else if postgres { usual_postgres_type(c.kind) } else { usual_type(c.kind) }
             if stored.is_empty() { wrong.push("${m.path}: what is the ${c.kind} in ${c.field} to the database? Say @normie.Model(stored: \"TEXT\"), or another type") }
             if c.references is .Some(there) {
                 if problem(models, c, there) is .Some(why) { wrong.push("${m.path}: ${c.field} $why") }
@@ -79,16 +90,25 @@ pub fn schema_of(models: [ModelInfo]) -> Schema fails { Unfit } {
                     .Some(there) => .Some(Target { table: there.table.clone(), column: there.column.clone(), on_delete: c.on_delete.clone() })
                     .None => .None
                 },
+                given: postgres && c.given,
             })
         }
         let indexes = indexes_of(m)
+        if postgres { indexes = [Index { name: short_name(i.name), ..i.clone() } for i in indexes] }
         for i in indexes {
             if !index_names.insert(i.name.clone()) { wrong.push("${m.path}: two indexes would be called ${i.name}") }
         }
         tables.push(Table { name: m.table.clone(), columns, indexes })
     }
     if !wrong.is_empty() { fail Unfit { why: wrong } }
-    Schema { version: SCHEMA_VERSION, tables }
+    Schema { tables, ..Schema.empty(database) }
+}
+
+/// Whether a default is a number, a truth value or a text, and nothing that has to be worked out.
+pub fn is_plain(sql: str) -> bool {
+    if sql is "TRUE" | "FALSE" || (try std.num.parse_f64(sql)).is_ok() { return true }
+    if sql.len() < 2 || !sql.starts_with("'") || !sql.ends_with("'") { return false }
+    !sql[1..sql.len() - 1].clone().replace("''", "").contains("'")
 }
 
 priv fn has_table(tables: Vec<Table>, name: str) -> bool {
@@ -105,6 +125,30 @@ priv fn usual_type(kind: str) -> str {
         "std.Vec<u8>" => "BLOB"
         _ => ""
     }
+}
+
+/// The same for PostgreSQL. It has no numbers without a sign, so they go in the next bigger type.
+priv fn usual_postgres_type(kind: str) -> str {
+    match kind {
+        "i8" | "u8" | "i16" => "SMALLINT"
+        "u16" | "i32" => "INTEGER"
+        "u32" | "i64" | "u64" => "BIGINT"
+        "bool" => "BOOLEAN"
+        "f32" => "REAL"
+        "f64" => "DOUBLE PRECISION"
+        "str" => "TEXT"
+        "std.Vec<u8>" => "BYTEA"
+        _ => ""
+    }
+}
+
+/// PostgreSQL cuts off what is longer, without a word.
+priv const LONGEST_NAME: u64 = 63
+
+/// `name`, or a shorter one that is still its own.
+priv fn short_name(name: str) -> str {
+    if name.len() <= LONGEST_NAME { return name.clone() }
+    "${name[0..name.floor_char_boundary(LONGEST_NAME - 9)]}_${sql.Migration.checksum(name)[0..8]}"
 }
 
 /// What is wrong with a foreign key, if anything.
@@ -131,6 +175,12 @@ priv fn indexes_of(m: ModelInfo) -> Vec<Index> {
             columns.push(c.column.clone())
             out.push(index_on(m.table, columns, true))
         }
+    }
+    for c in m.columns {
+        if c.index_with.is_empty() { continue }
+        let columns = c.index_with.clone()
+        columns.push(c.column.clone())
+        out.push(index_on(m.table, columns, false))
     }
     for c in m.columns {
         // Reading a relation looks rows up by their foreign key, so each has an index.

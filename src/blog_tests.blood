@@ -42,9 +42,24 @@ CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, bio TEXT);
 CREATE TABLE settings(user_id INTEGER PRIMARY KEY REFERENCES users(id), theme TEXT NOT NULL);
 CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), editor_id INTEGER REFERENCES users(id), title TEXT NOT NULL, viewCount INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE comments(id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL REFERENCES posts(id), parent_id INTEGER REFERENCES comments(id), body TEXT NOT NULL);
+"""
+const BLOG_ROWS: str = """
 INSERT INTO users VALUES (1, 'ada', 'hi'), (2, 'bob', NULL), (3, 'eve', '100% real');
 INSERT INTO settings VALUES (1, 'dark');
 INSERT INTO posts VALUES (1, 1, NULL, 'one', 5), (2, 1, 2, 'two', 50), (3, 2, 1, 'three', 7);
 INSERT INTO comments VALUES (1, 2, NULL, 'nice'), (2, 2, 1, 'thanks'), (3, 3, NULL, 'hm'), (4, 2, 1, 'agreed');
 """
-fn open_blog() needs { sql.Db } fails { sql.Error } { sql.exec_script(TABLES)? }
+fn open_blog() needs { sql.Db } fails { sql.Error } {
+    if on_postgres() { make_tables([User.model(), Settings.model(), Post.model(), Comment.model()])? } else { sql.exec_script(TABLES)? }
+    sql.exec_script(BLOG_ROWS)?
+    // PostgreSQL doesn't count the numbers that came with their rows.
+    if on_postgres() { sql.exec_script("SELECT setval(pg_get_serial_sequence('users', 'id'), 3); SELECT setval(pg_get_serial_sequence('posts', 'id'), 3); SELECT setval(pg_get_serial_sequence('comments', 'id'), 4)")? }
+}
+
+fn on_postgres() -> bool needs { sql.Db } { sql.Db.dialect() == .Postgres }
+/// The tables of `models`, as normie makes them.
+fn make_tables(models: [ModelInfo]) needs { sql.Db } fails { sql.Error } {
+    let database = sql.Db.dialect()
+    let tables = schema_of(models, database) catch { Unfit { .. } => fail .Usage }
+    for s in steps(Schema.empty(database), tables, Answers.new()) { sql.exec_script(s.sql)? }
+}

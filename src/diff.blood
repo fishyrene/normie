@@ -16,7 +16,7 @@ pub struct Answers { pub known: Map<str, str> }
 pub fn Answers.new() -> Answers { Answers { known: Map.new() } }
 pub fn Answers.to(a: Answers, key: str) -> Option<str> { a.known.lookup(key) }
 
-/// The next question, or `None` when the answers are enough for `sqlite_steps`.
+/// The next question, or `None` when the answers are enough for `steps`.
 pub fn next_question(old: Schema, new: Schema, answers: Answers) -> Option<Question> {
     let gone: Vec<str> = [t.name.clone() for t in old.tables if new.find(t.name).is_none()]
     for t in new.tables {
@@ -47,7 +47,7 @@ pub fn next_question(old: Schema, new: Schema, answers: Answers) -> Option<Quest
         let .Some(before) = now.find(t.name) else { continue }
         if !shares_columns(before, t) { continue }
         for c in t.columns {
-            if !needs_value(before, c) || answers.to("value ${t.name}.${c.name}").is_some() { continue }
+            if !needs_value(before, c, new.is_postgres()) || answers.to("value ${t.name}.${c.name}").is_some() { continue }
             let can_delete = before.find(c.name).is_some()
             let why = if can_delete { "can't be empty any more. What do the rows get where it is" } else { "is new and can't be empty. What do the rows get that are there already" }
             return .Some(Question { key: "value ${t.name}.${c.name}", text: "${t.name}.${c.name} $why?", choices: [], can_delete })
@@ -63,13 +63,20 @@ priv fn shares_columns(before: Table, t: Table) -> bool {
 }
 
 /// Whether rows that are there already have nothing to put in `c`.
-priv fn needs_value(before: Table, c: TableColumn) -> bool {
+priv fn needs_value(before: Table, c: TableColumn, postgres: bool) -> bool {
     if c.optional || !c.default.is_empty() { return false }
     match before.find(c.name) {
         .Some(was) => was.optional
-        // The database numbers the rows by itself.
-        .None => !(c.key && c.stored == "INTEGER")
+        .None => !is_numbered(c, postgres)
     }
+}
+
+/// Whether the database numbers the rows by itself. SQLite does that to every `INTEGER PRIMARY KEY`,
+/// wanted or not. In PostgreSQL a key that points at another table takes its number from there.
+priv fn is_numbered(c: TableColumn, postgres: bool) -> bool {
+    if !c.key { return false }
+    if !postgres { return c.stored == "INTEGER" }
+    sort_of(c.stored) == .Whole && !c.given && c.references.is_none() && c.default.is_empty()
 }
 
 /// `guildID` before the others, for `guild_id`.
@@ -128,7 +135,7 @@ priv fn rename_table(s: Schema, from: str, to: str) -> Schema {
         }
         tables.push(Table { name: if t.name == from { to.clone() } else { t.name.clone() }, columns, indexes: t.indexes.clone() })
     }
-    Schema { version: s.version, tables }
+    Schema { tables, ..s.clone() }
 }
 priv fn rename_column(s: Schema, table: str, from: str, to: str) -> Schema {
     let tables: Vec<Table> = []
@@ -149,5 +156,36 @@ priv fn rename_column(s: Schema, table: str, from: str, to: str) -> Schema {
         }
         tables.push(Table { name: t.name.clone(), columns, indexes })
     }
-    Schema { version: s.version, tables }
+    Schema { tables, ..s.clone() }
 }
+
+/// One change: a line for people, or several, and the SQL that makes it. One that only prepares
+/// another has no line.
+@derive(Eq, Show)
+pub struct Step {
+    pub what: str,
+    pub sql: str,
+}
+
+/// How to get from `old` to `new`, once `next_question` has nothing left to ask. Both are for the same
+/// database.
+pub fn steps(old: Schema, new: Schema, answers: Answers) -> Vec<Step> {
+    let (was, now) = (tidy(old), tidy(new))
+    if new.is_postgres() { postgres_steps(was, now, answers) } else { sqlite_steps(was, now, answers) }
+}
+/// The default `(5)` is `5`, so that it doesn't count as a change.
+priv fn tidy(s: Schema) -> Schema {
+    let tables: Vec<Table> = []
+    for t in s.tables {
+        let columns: Vec<TableColumn> = []
+        for c in t.columns {
+            let inside = if c.default.starts_with("(") && c.default.ends_with(")") { c.default[1..c.default.len() - 1].clone() } else { "" }
+            columns.push(if is_plain(inside) { TableColumn { default: inside, ..c.clone() } } else { c.clone() })
+        }
+        tables.push(Table { columns, ..t.clone() })
+    }
+    Schema { tables, ..s.clone() }
+}
+
+/// The answer to a question about empty cells that leaves out their rows.
+pub const DELETE_ROWS: str = "delete"

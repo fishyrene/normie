@@ -32,6 +32,10 @@ pub struct ColumnInfo {
     pub index: bool,
     /// The columns that it is unique together with.
     pub unique_with: Vec<str>,
+    /// The columns that it shares an index with. They come before it there.
+    pub index_with: Vec<str> = [],
+    /// A key that each row brings along.
+    pub given: bool = false,
 }
 
 /// A table, as data.
@@ -63,7 +67,9 @@ pub fn ModelInfo.find(m: ModelInfo, field: str) -> Option<ColumnInfo> {
 ///   `"guild_id, name"`.
 /// - `index: true`: makes finding and sorting by it fast. Keys, foreign keys and unique columns have
 ///   that already.
-/// - `stored`: the column's type in the database, for a type normie doesn't know: `"TEXT"`.
+/// - `index_with`: the same for queries that look at other fields as well, which come first: `"guild_id"`.
+/// - `stored`: the column's type in the database, for a type normie doesn't know or for another than
+///   the usual one: `"TEXT"`, or `"UUID"` in PostgreSQL.
 /// - `references`: the table and column that a foreign key points at, as `"users.id"`.
 /// - `name`: what to call the row a foreign key points at. `author_id` is `author` by itself.
 /// - `back`: what the other model calls the rows that point at it.
@@ -82,6 +88,7 @@ pub struct ModelAttrs {
     pub on_delete: str = "",
     pub unique_with: str = "",
     pub index: bool = false,
+    pub index_with: str = "",
     pub stored: str = "",
 }
 
@@ -114,9 +121,9 @@ pub fn normie.internal.column(field: str, column: str, kind: str, optional: bool
 pub fn normie.internal.foreign(move c: ColumnInfo, table: str, column: str, name: str, back: str, on_delete: str) -> ColumnInfo {
     ColumnInfo { references: .Some(KeyInfo { table: table.clone(), column: column.clone(), kind: c.kind.clone() }), name: name.clone(), back: back.clone(), on_delete: on_delete.clone(), ..c }
 }
-/// What only the database has to know. `unique_with` is a list with commas.
-pub fn normie.internal.details(move c: ColumnInfo, default: str, stored: str, index: bool, unique_with: str) -> ColumnInfo {
-    let others: Vec<str> = if unique_with.is_empty() { [] } else { unique_with.split(",") }
-    ColumnInfo { default: default.clone(), stored: stored.clone(), index, unique_with: others, ..c }
+/// What only the database has to know. `unique_with` and `index_with` are lists with commas.
+pub fn normie.internal.details(move c: ColumnInfo, default: str, stored: str, index: bool, unique_with: str, index_with: str, given: bool) -> ColumnInfo {
+    ColumnInfo { default: default.clone(), stored: stored.clone(), index, unique_with: parts_of(unique_with), index_with: parts_of(index_with), given, ..c }
 }
+priv fn parts_of(list: str) -> Vec<str> { if list.is_empty() { [] } else { list.split(",") } }
 pub fn normie.internal.model(path: str, move key: KeyInfo, move columns: Vec<ColumnInfo>) -> ModelInfo { ModelInfo { path: path.clone(), table: key.table.clone(), key, columns } }

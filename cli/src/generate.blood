@@ -1,0 +1,377 @@
+/// Writing models for tables that have none. The other way round there is nothing to write: Blood makes
+/// `Post.New` and `Post.c()` from a model each time it compiles.
+namespace normie.cli
+
+/// Adds a struct for each table of the last migration that has no model yet.
+fn generate(p: Project, folder: Folder) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Halt, std.sys.IoError } {
+    if folder.saved.tables.is_empty() { fail Halt { why: "There are no tables to write models for. `normie adopt` reads them from a database that is there already.\n\n$NOT_NEEDED" } }
+    let there = Source { tables: [], types: [] }
+    read_sources(p.root, mut there)?
+    let made = models_for(folder.saved, there.tables, there.types)
+    if made.names.is_empty() && made.left_out.is_empty() {
+        std.sys.Stdio.eprintln("Every table has a model already.\n\n$NOT_NEEDED")
+        return
+    }
+    if !made.names.is_empty() {
+        let file = std.path.join((try std.path.parent(p.folder)).ok() ?? "", "models.blood")
+        let place = std.path.join(p.root, file)
+        let before = if std.sys.Fs.exists(place)? { read_file(place)? } else { "/// The tables.\nnamespace ${p.name}\n" }
+        std.sys.write_text(place, "$before${if before.ends_with("\n") { "" } else { "\n" }}\n${made.text}")?
+        for name in made.names { std.sys.Stdio.eprintln("  $name") }
+        std.sys.Stdio.eprintln("\nWrote ${count(made.names.len(), "model")} into $file. Their names, and those of their fields, can change as you\nlike: `table` and `column` say what they are in the database.")
+    }
+    if !made.left_out.is_empty() {
+        std.sys.Stdio.eprintln("\nThese can't be in a model, so the next migration would delete them:\n")
+        for one in made.left_out { std.sys.Stdio.eprintln("  $one") }
+    }
+    if made.names.is_empty() { return }
+    std.sys.Stdio.eprintln("")
+    let steps = changes(folder.saved, read_models(p, if folder.saved.is_postgres() { .Postgres } else { .Sqlite })?)
+    if steps.is_empty() {
+        std.sys.Stdio.eprintln("The models say all that the tables do.")
+        return
+    }
+    std.sys.Stdio.eprintln("Models can't say everything in the way that the tables do. `normie migrate` would change this:\n")
+    show(steps)
+}
+const NOT_NEEDED: str = "From models to code there is nothing to generate: Blood makes Post.New and Post.c() itself,\neach time it compiles."
+
+/// What the package has already, from the text of its files. Blood knows more, but only when all of it
+/// means something. The rest may use models that aren't written yet.
+struct Source {
+    /// Those that have a model.
+    tables: Vec<str>,
+    types: Vec<str>,
+}
+priv fn read_sources(folder: str, mut into: Source) needs { std.sys.Fs } fails { Halt, std.sys.IoError } {
+    for e in std.sys.Fs.list(folder)? {
+        let place = std.path.join(folder, e.name)
+        if e.name.starts_with(".") { continue }
+        if e.kind == .Dir {
+            // Another package may be inside this one.
+            if !std.sys.Fs.exists(std.path.join(place, "package.blood"))? { read_sources(place, mut into)? }
+        } else if e.name.ends_with(".blood") { read_source(read_file(place)?, mut into) }
+    }
+}
+fn read_source(text: str, mut into: Source) {
+    let code: Vec<str> = [l.trim().clone() for l in text.lines() if !l.trim().starts_with("//")]
+    for part in std.text.join(code, "\n").split("normie.Model(") {
+        let end = (try part.find(")")).ok() ?? 0
+        if between(part[0..end].clone(), "table: \"", "\"") is .Some(name) { into.tables.push(name) }
+    }
+    for line in code {
+        let before = ""
+        for word in line.replace("<", " ").replace("(", " ").split(" ") {
+            if before is "struct" | "enum" | "trait" | "type" | "service" | "layer" { for name in word.split(".") { into.types.push(name.clone()) } }
+            before = word.clone()
+        }
+    }
+}
+
+struct Written {
+    /// The structs, in Blood.
+    text: str,
+    /// `User, for users`
+    names: Vec<str>,
+    /// Tables and columns whose names Blood can't write.
+    left_out: Vec<str>,
+}
+
+/// Types that Blood knows without a prefix.
+const TAKEN: [str; 30] = ["Arena", "Atomic", "Box", "Clone", "Copy", "Default", "Discard", "Eq", "Err", "Error", "Gen", "Hash", "Iterator", "Malformed", "Map", "Mutex", "Never", "None", "NotFound", "Ok", "Option", "Ord", "Ordering", "Result", "Set", "Shared", "Show", "Some", "String", "Vec"]
+
+/// Structs for the tables that aren't in `have`. `taken` are names that structs can't have.
+fn models_for(s: normie.Schema, have: Vec<str>, taken: Vec<str>) -> Written {
+    let used: Set<str> = Set.new()
+    for name in TAKEN { used.insert(name.clone()) }
+    for name in taken { used.insert(name.clone()) }
+    let backs: Set<str> = Set.new()
+    let out = Written { text: "", names: [], left_out: [] }
+    let structs: Vec<str> = []
+    for t in s.tables {
+        if have.contains(t.name) { continue }
+        if !is_name(t.name) {
+            out.left_out.push("the table ${t.name}")
+            continue
+        }
+        let name = struct_name(t.name, mut used)
+        structs.push(struct_for(s, t, name, mut backs))
+        out.names.push("$name, for ${t.name}")
+        for c in t.columns { if !is_name(c.name) { out.left_out.push("the column ${c.name} of ${t.name}") } }
+    }
+    out.text = std.text.join(structs, "\n")
+    out
+}
+
+/// One table. `backs` are the names that relations have in the tables that they lead to.
+priv fn struct_for(s: normie.Schema, t: normie.Table, name: str, mut backs: Set<str>) -> str {
+    let fields = field_names(t)
+    let unique = together(t, fields, true)
+    let others = together(t, fields, false)
+    let relations: Set<str> = Set.new()
+    let above: Vec<str> = []
+    let lines: Vec<str> = []
+    if !has_key(t) {
+        lines.push("    /// A model needs a key of one column, and the table has none. The next migration adds it.")
+        let all: Vec<str> = [fields.lookup(c.name) ?? "" for c in t.columns]
+        lines.push(if all.contains("id") { "    @normie.Model(key: true) ${free("row_id", all)}: i64" } else { "    id: i64" })
+    }
+    for i in t.indexes {
+        let of = std.text.join(i.columns, ", ")
+        if i.columns.len() > 1 && !unique.said.contains(i.name) && !others.said.contains(i.name) { above.push("/// Models can't say this, so the next migration drops it: ${i.name}, an index on $of.") }
+    }
+    for c in t.columns {
+        let .Some(field) = fields.lookup(c.name) else { continue }
+        let (kind, there) = kind_of_column(s, c)
+        let attrs: Vec<str> = []
+        if c.key && field != "id" { attrs.push("key: true") }
+        if c.given { attrs.push("given: true") }
+        if c.name != field { attrs.push("column: ${literal(c.name)}") }
+        if s.is_postgres() && usual_type(kind) != c.stored { attrs.push("stored: ${literal(c.stored)}") }
+        if there is .Some(target) {
+            attrs.push("references: \"${target.table}.${target.column}\"")
+            let relation = if field.ends_with("_id") { field[0..field.len() - 3].clone() } else { field.clone() }
+            if !relations.insert(relation.clone()) {
+                relation = free("${field}_row", relations.items_view())
+                relations.insert(relation.clone())
+                attrs.push("name: \"$relation\"")
+            }
+            attrs.push("back: \"${back_name(s, t, target, relation, mut backs)}\"")
+            if target.on_delete == "cascade" || target.on_delete == "set null" && c.optional { attrs.push("on_delete: \"${target.on_delete}\"") }
+        } else if c.references is .Some(target) {
+            lines.push("    /// It points at ${target.table}.${target.column}, which a model can only do with the same type, at a key or something unique.")
+        }
+        let alone = has_index(t, c.name, true)
+        if alone && !c.key { attrs.push("unique: true") }
+        if unique.fields.lookup(c.name) is .Some(names) { attrs.push("unique_with: \"$names\"") }
+        if others.fields.lookup(c.name) is .Some(names) { attrs.push("index_with: \"$names\"") }
+        if !alone && !c.key && there.is_none() && has_index(t, c.name, false) { attrs.push("index: true") }
+        let plain = if c.optional || c.key { "" } else { plain_value(c.default, kind) }
+        if plain.is_empty() && !c.default.is_empty() { attrs.push("default: ${literal(inside(c.default))}") }
+        let said = if attrs.is_empty() { "" } else { "@normie.Model(${std.text.join(attrs, ", ")}) " }
+        lines.push("    $said${as_written(field)}: ${if c.optional { "Option<$kind>" } else { kind.clone() }}${if plain.is_empty() { "" } else { " = $plain" }}")
+    }
+    let doc = if above.is_empty() { "" } else { "${std.text.join(above, "\n")}\n" }
+    "$doc@derive(normie.Model)\n@normie.Model(table: \"${t.name}\")\nstruct $name {\n${std.text.join(lines, "\n")}\n}\n"
+}
+
+priv fn has_key(t: normie.Table) -> bool { t.columns.any({ c => c.key && is_name(c.name) }) }
+priv fn has_index(t: normie.Table, column: str, unique: bool) -> bool { t.indexes.any({ i => i.unique == unique && i.columns.len() == 1 && i.columns[0] == column }) }
+
+/// Columns that share an index. The last one says so, and names the others.
+priv struct Together {
+    /// What each column that says it has as `unique_with` or `index_with`.
+    fields: Map<str, str>,
+    /// The indexes that a field speaks for.
+    said: Vec<str>,
+}
+priv fn together(t: normie.Table, fields: Map<str, str>, unique: bool) -> Together {
+    let out = Together { fields: Map.new(), said: [] }
+    for i in t.indexes {
+        if i.unique != unique || i.columns.len() < 2 || i.columns.any({ c => !fields.contains(c) }) { continue }
+        // Each column can say it once. Another order would do for `UNIQUE`, but not for finding.
+        let speaker = ""
+        for c in i.columns { if !out.fields.contains(c) { speaker = c.clone() } }
+        if speaker.is_empty() || !unique && speaker != i.columns[i.columns.len() - 1] { continue }
+        out.fields.insert(speaker.clone(), std.text.join([fields.lookup(c) ?? "" for c in i.columns if c != speaker], ", "))
+        out.said.push(i.name.clone())
+    }
+    out
+}
+
+/// The type of a field, and where it points when a model can say that. A foreign key has the type of
+/// what it points at.
+priv fn kind_of_column(s: normie.Schema, c: normie.TableColumn) -> (str, Option<normie.Target>) {
+    let own = plain_kind(s, c)
+    let (at, first) = (c.clone(), Option<normie.Target>.None)
+    // One may lead to the next, and in the end back to the first.
+    for _ in 0..10 {
+        let .Some(there) = at.references.clone() else { break }
+        let .Some(t) = s.find(there.table) else { break }
+        let .Some(next) = t.find(there.column) else { break }
+        let same = is_whole(own) && is_whole(plain_kind(s, next)) || own == plain_kind(s, next)
+        if !same || !is_name(t.name) || !is_name(next.name) || !(next.key || has_index(t, next.name, true)) { break }
+        if first.is_none() { first = .Some(there) }
+        at = next.clone()
+    }
+    (plain_kind(s, at), first)
+}
+priv fn is_whole(kind: str) -> bool { kind is "i16" | "i32" | "i64" }
+
+priv fn plain_kind(s: normie.Schema, c: normie.TableColumn) -> str {
+    if s.is_postgres() {
+        for (kind, stored) in USUAL { if stored == c.stored { return kind.clone() } }
+        // It comes and goes as text: UUID, TIMESTAMPTZ, NUMERIC.
+        return "str"
+    }
+    let kind = std.text.ascii_lower_str(c.stored)
+    if kind.contains("bool") || kind == "integer" && c.default is "TRUE" | "FALSE" { return "bool" }
+    if kind.contains("int") { return "i64" }
+    if kind.contains("blob") { return "Vec<u8>" }
+    for part in ["real", "floa", "doub", "num", "dec"] { if kind.contains(part) { return "f64" } }
+    "str"
+}
+/// What normie takes for a type in PostgreSQL.
+const USUAL: [(str, str); 8] = [("i16", "SMALLINT"), ("i32", "INTEGER"), ("i64", "BIGINT"), ("bool", "BOOLEAN"), ("f32", "REAL"), ("f64", "DOUBLE PRECISION"), ("str", "TEXT"), ("Vec<u8>", "BYTEA")]
+priv fn usual_type(kind: str) -> str {
+    for (k, stored) in USUAL { if k == kind { return stored.clone() } }
+    ""
+}
+
+/// What the rows of `t` are called where `target` is: `posts`, or `posts_by_editor` when that's taken.
+priv fn back_name(s: normie.Schema, t: normie.Table, target: normie.Target, relation: str, mut backs: Set<str>) -> str {
+    let names: Vec<str> = []
+    if s.find(target.table) is .Some(there) {
+        let fields = field_names(there)
+        for c in there.columns { names.push(fields.lookup(c.name) ?? "") }
+    }
+    let short = std.text.join(words(t.name), "_")
+    for name in [short.clone(), "${short}_by_$relation", "${short}_by_${relation}_2"] {
+        if !names.contains(name) && backs.insert("${target.table} $name") { return name.clone() }
+    }
+    "${short}_by_${relation}_3"
+}
+
+/// A default as Blood writes it, or nothing when only the database can say it.
+priv fn plain_value(default: str, kind: str) -> str {
+    let sql = inside(default)
+    if !normie.is_plain(sql) { return "" }
+    match kind {
+        "i16" | "i32" | "i64" => if (try std.num.parse_i64(sql)).ok() is .Some(n) && "$n" == sql { sql } else { "" }
+        "f64" => if (try std.num.parse_f64(sql)).ok() is .Some(x) && "$x" == sql && sql.contains(".") { sql } else { "" }
+        "bool" => match sql {
+            "TRUE" => "true"
+            "FALSE" => "false"
+            _ => ""
+        }
+        "str" => if sql.starts_with("'") { literal(sql[1..sql.len() - 1].clone().replace("''", "'")) } else { "" }
+        _ => ""
+    }
+}
+/// `now()` for `(now())`: a model puts it in parentheses again.
+priv fn inside(default: str) -> str { if is_wrapped(default) { default[1..default.len() - 1].clone() } else { default.clone() } }
+/// Whether the first parenthesis is the one that the last one closes.
+fn is_wrapped(sql: str) -> bool {
+    if !sql.starts_with("(") { return false }
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if closing(b) is .Some(end) && b != '[' {
+            i = ((try sql.find_from(end, i + 1)).ok() ?? sql.len()) + 1
+            continue
+        }
+        if b == '(' { depth += 1 }
+        if b == ')' {
+            depth = depth.saturating_sub(1)
+            if depth == 0 { return i + 1 == sql.len() }
+        }
+        i += 1
+    }
+    false
+}
+
+/// A text in Blood, with its quotes.
+fn literal(text: str) -> str {
+    let out = text.replace("\\", "\\\\").replace("$$", "$$$$").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
+    "\"$out\""
+}
+
+/// Whether a model can call a table or a column this.
+fn is_name(name: str) -> bool { (try sql.validate_ident(name)).is_ok() }
+
+/// Words that Blood keeps for itself. `r#` in front makes a name of one.
+const KEYWORDS: [str; 26] = ["break", "const", "continue", "else", "ensures", "enum", "false", "fn", "for", "if", "let", "loop", "match", "move", "mut", "namespace", "priv", "recur", "region", "requires", "return", "self", "struct", "test", "true", "while"]
+priv fn as_written(field: str) -> str {
+    for word in KEYWORDS { if word == field { return "r#$field" } }
+    field.clone()
+}
+
+/// What each column is called in Blood, for those that can be.
+priv fn field_names(t: normie.Table) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let used: Vec<str> = []
+    for c in t.columns {
+        if !is_name(c.name) { continue }
+        let name = std.text.join(words(c.name), "_")
+        if name.is_empty() { name = "column" }
+        if std.text.is_ascii_digit(name.byte(0)) { name = "n$name" }
+        name = free(name, used)
+        used.push(name.clone())
+        out.insert(c.name.clone(), name)
+    }
+    out
+}
+priv fn has(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+/// `name`, or `name_2` when that's taken.
+priv fn free(name: str, taken: [str]) -> str {
+    let (out, n) = (name.clone(), 1u64)
+    while has(taken, out) {
+        n += 1
+        out = "${name}_$n"
+    }
+    out
+}
+
+/// `user`, `id` for `userID` and `user_id`.
+fn words(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let low = std.text.ascii_lower_str(name)
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let big = is_big(b)
+        if big && i > 0 {
+            // `HTTPServer` is `http`, `server`, but `guildIDs` is `guild`, `ids`.
+            let next_small = i + 1 < name.len() && std.text.is_ascii_lower(name.byte(i + 1)) && name[i + 1..name.len()] != "s"
+            if !is_big(name.byte(i - 1)) || next_small {
+                out.push(word)
+                word = ""
+            }
+        }
+        if b == '_' {
+            out.push(word)
+            word = ""
+        } else { word.push(low[i..i + 1]) }
+    }
+    out.push(word)
+    [w.clone() for w in out if !w.is_empty()]
+}
+priv fn is_big(b: u8) -> bool { std.text.ascii_lower(b) != b }
+
+/// `User` for `users`, or the next best name that is free.
+fn struct_name(table: str, mut used: Set<str>) -> str {
+    let all = words(table)
+    if all.is_empty() { all.push("table") }
+    let one = all.clone()
+    one[one.len() - 1] = singular(all[all.len() - 1])
+    for name in [joined(one), joined(all), "${joined(one)}Row"] {
+        if used.insert(name.clone()) { return name.clone() }
+    }
+    let name = free("${joined(one)}Row", used.items_view())
+    used.insert(name.clone())
+    name
+}
+priv fn joined(words: Vec<str>) -> str {
+    let out = ""
+    for w in words {
+        let big = std.text.ascii_upper_str(w)
+        out.push(big[0..1])
+        out.push(w[1..w.len()])
+    }
+    if std.text.is_ascii_digit(out.byte(0)) { "T$out" } else { out }
+}
+
+/// Words where the rules below go wrong.
+const ODD: [(str, str); 20] = [("people", "person"), ("children", "child"), ("men", "man"), ("women", "woman"), ("series", "series"), ("species", "species"), ("news", "news"), ("movies", "movie"), ("cookies", "cookie"), ("ties", "tie"), ("caches", "cache"), ("statuses", "status"), ("aliases", "alias"), ("bonuses", "bonus"), ("viruses", "virus"), ("buses", "bus"), ("indices", "index"), ("matrices", "matrix"), ("analyses", "analysis"), ("quizzes", "quiz")]
+fn singular(word: str) -> str {
+    for (many, one) in ODD { if many == word { return one.clone() } }
+    if word.len() < 3 || !word.ends_with("s") { return word.clone() }
+    for end in ["ss", "us", "is"] { if word.ends_with(end) { return word.clone() } }
+    if word.ends_with("ies") && word.len() > 4 { return "${word[0..word.len() - 3]}y" }
+    for end in ["sses", "xes", "ches", "shes", "zzes"] { if word.ends_with(end) { return word[0..word.len() - 2].clone() } }
+    word[0..word.len() - 1].clone()
+}

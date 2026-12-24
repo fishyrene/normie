@@ -10,10 +10,9 @@ struct Folder {
 }
 
 /// Asks what it has to, and writes the migration from the last one to `new`.
-fn write_migration(p: Project, new: normie.Schema, name: str) needs { std.sys.Fs, std.sys.Stdio } fails { Halt, std.sys.IoError } {
-    let folder = read_folder(p)?
-    let answers = ask_all(folder.saved, new)?
-    let steps = normie.sqlite_steps(folder.saved, new, answers)
+fn write_migration(p: Project, folder: Folder, new: normie.Schema, name: str, mut typed: Typed) needs { std.sys.Fs, std.sys.Stdio } fails { Halt, std.sys.IoError } {
+    let answers = ask_all(folder.saved, new, mut typed)?
+    let steps = normie.steps(folder.saved, new, answers)
     if steps.is_empty() {
         std.sys.Stdio.eprintln("Nothing to do: the tables are like the models already.")
         return
@@ -26,13 +25,17 @@ fn write_migration(p: Project, new: normie.Schema, name: str) needs { std.sys.Fs
 }
 const FIRST: str = "Your program runs it with this line, where it opens the database:\n\n  let _ = normie.migrate(MIGRATIONS)?\n"
 
-/// Whether the models changed since the last migration. It asks nothing, so what has another name now
-/// is something that goes and something that comes.
-fn show_changes(p: Project, new: normie.Schema) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Halt, std.sys.IoError } {
-    let folder = read_folder(p)?
+/// What changed. It asks nothing, so what has another name now is something that goes and something
+/// that comes.
+fn changes(old: normie.Schema, new: normie.Schema) -> Vec<normie.Step> {
     let answers = normie.Answers.new()
-    while normie.next_question(folder.saved, new, answers) is .Some(q) { answers.known.insert(q.key.clone(), "") }
-    let steps = normie.sqlite_steps(folder.saved, new, answers)
+    while normie.next_question(old, new, answers) is .Some(q) { answers.known.insert(q.key.clone(), "") }
+    normie.steps(old, new, answers)
+}
+
+/// Whether the models changed since the last migration.
+fn show_changes(folder: Folder, new: normie.Schema) -> bool needs { std.sys.Stdio } {
+    let steps = changes(folder.saved, new)
     if steps.is_empty() {
         std.sys.Stdio.eprintln("The tables are like the models, with ${count(folder.files.len(), "migration")}.")
         return false
@@ -57,7 +60,7 @@ fn add_file(p: Project, folder: Folder, name: str, up: str, tables: normie.Schem
     let files = folder.files.clone()
     files.push(file.clone())
     std.sys.Fs.make_dir_all(std.path.join(p.root, p.folder))?
-    std.sys.write_text(p.at(file), migration_file(p.name, version, title, up))?
+    std.sys.write_text(p.at(file), migration_file(p.name, version, title, up, tables.is_postgres()))?
     std.sys.write_text(p.at("all.blood"), list_file(p.name, files))?
     std.sys.write_text(p.at("schema.json"), "${schema_text(tables)}\n")?
     file
@@ -104,9 +107,8 @@ priv fn number(n: u64) -> str {
     out
 }
 
-fn ask_all(old: normie.Schema, new: normie.Schema) -> normie.Answers needs { std.sys.Stdio } fails { Halt } {
+fn ask_all(old: normie.Schema, new: normie.Schema, mut typed: Typed) -> normie.Answers needs { std.sys.Stdio } fails { Halt } {
     let answers = normie.Answers.new()
-    let typed = Typed { text: "", at: 0 }
     while normie.next_question(old, new, answers) is .Some(q) {
         std.sys.Stdio.eprintln(q.text)
         let answer = if q.choices.is_empty() { ask_sql(q.can_delete, mut typed)? } else { ask_name(q.choices, mut typed)? }
@@ -135,8 +137,33 @@ priv fn ask_sql(can_delete: bool, mut typed: Typed) -> str needs { std.sys.Stdio
     }
 }
 
+/// Which database the migrations are for: that of the ones there are, or else the one that the package
+/// uses.
+fn database_of(p: Project, folder: Folder, mut typed: Typed) -> sql.Dialect needs { std.sys.Fs, std.sys.Stdio } fails { Halt, std.sys.IoError } {
+    let text = read_file(std.path.join(p.root, "package.blood"))?
+    let (postgres, sqlite) = (manifest_uses(text, "sql.pg"), manifest_uses(text, "sql.sqlite"))
+    if !folder.files.is_empty() {
+        let was = folder.saved.is_postgres()
+        if was && sqlite && !postgres || !was && postgres && !sqlite {
+            let (from, to) = if was { ("PostgreSQL", "SQLite") } else { ("SQLite", "PostgreSQL") }
+            fail Halt { why: "The migrations in ${p.folder} are for $from, and ${p.name} uses $to now. Move that folder away and run\nthis again: it starts over, for a new database." }
+        }
+        return if was { .Postgres } else { .Sqlite }
+    }
+    if postgres != sqlite { return if postgres { .Postgres } else { .Sqlite } }
+    std.sys.Stdio.eprintln("Which database are the migrations for?\n  1  SQLite\n  2  PostgreSQL")
+    loop {
+        match typed.line()? {
+            "1" => return .Sqlite
+            "2" => return .Postgres
+            _ => std.sys.Stdio.eprintln("Type 1 or 2.")
+        }
+    }
+}
+
 /// What came in from the terminal and wasn't read yet: one read may bring several lines.
-priv struct Typed { text: str, at: u64 }
+struct Typed { text: str, at: u64 }
+fn Typed.new() -> Typed { Typed { text: "", at: 0 } }
 
 priv fn Typed.line(mut t: Typed) -> str needs { std.sys.Stdio } fails { Halt } {
     let quit = Halt { why: "Nothing was written, as there is a question without an answer. Run it in a terminal." }
@@ -155,14 +182,16 @@ priv fn Typed.line(mut t: Typed) -> str needs { std.sys.Stdio } fails { Halt } {
 
 /// `add posts.slug`, and that there is more when there is.
 priv fn title_of(steps: Vec<normie.Step>) -> str {
-    let lines = steps[0].what.lines()
+    let all: Vec<str> = [s.what.clone() for s in steps if !s.what.is_empty()]
+    if all.is_empty() { return "change" }
+    let lines = all[0].lines()
     let first = lines[0]
     let verb = if first.starts_with("+") { "add" } else if first.starts_with("-") { "remove" } else { "change" }
     // `+ posts.slug`, `- table tags, and every row in it`, `~ posts.title is called headline now`
     let what = first[2..first.len()].clone()
     if what.starts_with("table ") || what.starts_with("index ") { what = what[6..what.len()].clone() }
     let end = std.num.min((try what.find(" ")).ok() ?? what.len(), (try what.find(",")).ok() ?? what.len())
-    "$verb ${what[0..end]}${if steps.len() > 1 || lines.len() > 1 { " and more" } else { "" }}"
+    "$verb ${what[0..end]}${if all.len() > 1 || lines.len() > 1 { " and more" } else { "" }}"
 }
 /// `add_posts_slug`
 priv fn file_name(title: str) -> str {
@@ -177,8 +206,8 @@ priv fn file_name(title: str) -> str {
     if out.is_empty() { "change" } else { out }
 }
 
-fn migration_file(home: str, version: u64, title: str, up: str) -> str {
-    "/// Written by normie. Change what you like until it ran somewhere that matters.\nnamespace $home\n\nconst M${number(version)}: normie.Migration = normie.Migration { version: $version, name: \"${escaped(title)}\", up: \"\"\"\n${escaped(up)}\n\"\"\" }\n"
+fn migration_file(home: str, version: u64, title: str, up: str, postgres: bool) -> str {
+    "/// Written by normie. Change what you like until it ran somewhere that matters.\nnamespace $home\n\nconst M${number(version)}: normie.Migration = normie.Migration { version: $version, name: \"${escaped(title)}\",${if postgres { " database: .Postgres," } else { "" }} up: \"\"\"\n${escaped(up)}\n\"\"\" }\n"
 }
 fn list_file(home: str, files: Vec<str>) -> str {
     let names: Vec<str> = ["M${f[0..4]}" for f in files]

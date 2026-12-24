@@ -1,18 +1,9 @@
 /// Changes to tables, as SQL for SQLite.
 namespace normie
 
-/// One change: a line for people, and the SQL that makes it.
-@derive(Eq, Show)
-pub struct Step {
-    pub what: str,
-    pub sql: str,
-}
-
-/// How to get from `old` to `new`, once `next_question` has nothing left to ask.
-///
 /// SQLite can add, rename and drop a column. For anything else the table is made again and its rows
 /// are copied, which is only safe while foreign keys are off: `normie.migrate` sees to that.
-pub fn sqlite_steps(old: Schema, new: Schema, answers: Answers) -> Vec<Step> {
+priv fn sqlite_steps(old: Schema, new: Schema, answers: Answers) -> Vec<Step> {
     let out: Vec<Step> = []
     let (now, renames) = after_renames(old, new, answers)
     // First, as a name that differs only in upper and lower case is taken until then.
@@ -108,11 +99,19 @@ priv fn can_add(c: TableColumn) -> bool {
     c.optional || !c.default.is_empty()
 }
 
+/// `REAL`, `NUMERIC`, `DECIMAL(10, 2)`: SQLite takes any name for a type.
+priv fn has_fractions(stored: str) -> bool {
+    let kind = std.text.ascii_lower_str(stored)
+    for part in ["real", "floa", "doub", "num", "dec"] { if kind.contains(part) { return true } }
+    false
+}
+
 priv fn differences(was: TableColumn, c: TableColumn) -> Vec<str> {
     let out: Vec<str> = []
     if was.stored != c.stored { out.push("is ${c.stored} now, not ${was.stored}") }
     if was.optional != c.optional { out.push(if c.optional { "can be empty now" } else { "can't be empty any more" }) }
     if was.key != c.key { out.push(if c.key { "is the key now" } else { "isn't the key any more" }) }
+    if was.given != c.given { out.push(if c.given { "isn't numbered by the database any more" } else { "is numbered by the database now" }) }
     if was.default != c.default { out.push(if c.default.is_empty() { "has no default any more" } else { "has the default ${c.default} now" }) }
     if was.references != c.references {
         out.push(match c.references {
@@ -125,9 +124,6 @@ priv fn differences(was: TableColumn, c: TableColumn) -> Vec<str> {
     }
     out
 }
-
-/// The answer to a question about empty cells that leaves out their rows.
-pub const DELETE_ROWS: str = "delete"
 
 /// Makes `t` next to the old table, copies the rows, and puts it in its place.
 priv fn make_again(before: Table, t: Table, answers: Answers) -> Vec<str> {
@@ -149,7 +145,7 @@ priv fn make_again(before: Table, t: Table, answers: Answers) -> Vec<str> {
             continue
         }
         let cell = quoted(c.name)
-        if c.stored == "INTEGER" && was.stored is "REAL" | "NUMERIC" {
+        if c.stored == "INTEGER" && has_fractions(was.stored) {
             out.push("-- What is after the point in ${t.name}.${c.name} goes.")
             cell = "CASE typeof($cell) WHEN 'real' THEN CAST($cell AS INTEGER) ELSE $cell END"
         } else if was.stored != c.stored {
@@ -206,5 +202,5 @@ priv fn column_sql(c: TableColumn) -> str {
     }
     out
 }
-/// The names of tables and columns have no quotes in them: the derive sees to that.
-priv fn quoted(name: str) -> str { "\"$name\"" }
+/// Models have no quotes in their names, but tables from elsewhere may.
+priv fn quoted(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }

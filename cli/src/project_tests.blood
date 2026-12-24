@@ -56,6 +56,7 @@ test "it understands what Blood answers" {
     assert answer_of("ok 1 passed", "dbg: \"<<normie $none normie>>\"") == "0 tables"
     assert answer_of("", "<<unfit a\n  b unfit>>") == "These models can't be tables:\n  a\n  b"
     assert answer_of("error: normie.schema_of is not bound", "").contains("`blood pkg update normie`")
+    assert answer_of("", "rejected argument_arity_mismatch: expected 1 argument, got 2\n  match try normie.schema_of([shop.User.model()], .Postgres) {").contains("`blood pkg update normie`")
     assert answer_of("error: shop.x is not bound", "") == "Blood can't read the models:\n\nerror: shop.x is not bound"
     assert answer_of("<<normie {} normie>>", "").contains("Update both.")
 }

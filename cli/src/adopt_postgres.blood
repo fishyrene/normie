@@ -1,0 +1,274 @@
+/// Reading the tables of a PostgreSQL database.
+namespace normie.cli
+
+fn is_address(from: str) -> bool { from.starts_with("postgres://") || from.starts_with("postgresql://") }
+
+/// Reads the tables in the schema that the address leads to. It only asks, and changes nothing.
+fn look_into_postgres(address: str) -> Found needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Halt } {
+    // The address may have a password in it, so messages leave it out.
+    let pool = sql.pg.Pool.open_url(address) catch { e => fail Halt { why: "Can't make sense of that address: $e. It looks like postgres://name:password@localhost/shop." } }
+    defer pool.close()
+    try { provide { sql.pg.Pooled(pool) } { read_postgres()? } } catch {
+        Halt { why } => fail Halt { why }
+        e => {
+            // What the server says is about names and never about the password.
+            if pool.last_server_error() is .Some(said) { fail Halt { why: "Can't read that database: ${said.message}." } }
+            fail Halt { why: if e is .Connection { "Nothing answers at that address. Is the server running, and is the address right?" } else { "Can't read that database: $e." } }
+        }
+    }
+}
+
+const HERE: str = "(SELECT oid FROM pg_namespace WHERE nspname = current_schema())"
+const NO_NAME: str = "a model has no names like that"
+/// Between the names in one cell. No name has that in it.
+const BETWEEN: str = "\u{1f}"
+
+fn read_postgres() -> Found needs { sql.Db } fails { Halt, sql.Error } {
+    let out = Found { tables: normie.Schema.empty(.Postgres), made: [], unknown: [], apart: [] }
+    for row in rows_of("SELECT extname FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY extname")? { out.made.push("CREATE EXTENSION IF NOT EXISTS ${quoted(text_at(row, 0))};") }
+    for row in rows_of("SELECT format_type(t.oid, NULL), t.typtype::TEXT, CASE t.typtype WHEN 'e' THEN (SELECT string_agg(quote_literal(enumlabel), ', ' ORDER BY enumsortorder) FROM pg_enum WHERE enumtypid = t.oid) ELSE concat_ws(' ', format_type(t.typbasetype, t.typtypmod), 'DEFAULT ' || t.typdefault, (SELECT string_agg(pg_get_constraintdef(oid, TRUE), ' ') FROM pg_constraint WHERE contypid = t.oid)) END FROM pg_type t WHERE t.typnamespace = $HERE AND t.typtype IN ('e', 'd') AND ${not_from_extension("pg_type", "t.oid")} ORDER BY t.oid")? {
+        let what = if text_at(row, 1) == "d" { "DOMAIN ${text_at(row, 0)} AS ${text_at(row, 2)}" } else { "TYPE ${text_at(row, 0)} AS ENUM (${text_at(row, 2)})" }
+        out.made.push("DO $$$$ BEGIN\n    CREATE $what;\nEXCEPTION WHEN duplicate_object THEN NULL;\nEND $$$$;")
+    }
+    let found: Vec<Relation> = []
+    for row in rows_of("SELECT c.oid::INT8, c.relname, c.relkind::TEXT, c.relispartition, c.relrowsecurity, CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) END, EXISTS (SELECT 1 FROM pg_constraint WHERE contype = 'f' AND confrelid = c.oid AND cardinality(conkey) > 1) FROM pg_class c WHERE c.relnamespace = $HERE AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND ${not_from_extension("pg_class", "c.oid")} ORDER BY c.oid")? {
+        let (oid, name, kind) = (number_at(row, 0), text_at(row, 1), text_at(row, 2))
+        if name == "schema_migrations" { fail Halt { why: HAS_MIGRATIONS } }
+        if truth_at(row, 3) {
+            out.apart.push("the partition $name")
+            continue
+        }
+        if kind is "v" | "m" | "f" {
+            out.apart.push("the ${if kind == "f" { "foreign table" } else { "view" }} $name")
+            continue
+        }
+        if truth_at(row, 4) { out.apart.push("who may see which rows of $name") }
+        let r = read_relation(oid, name, text_at(row, 5), mut out)?
+        let keyed = r.table.columns.any({ c => c.key })
+        if !is_name(name) { r.strange = NO_NAME } else if !keyed && truth_at(row, 6) { r.strange = "its key has several columns, and a foreign key points at them" } else if !keyed && !r.partition_by.is_empty() { r.strange = "it has partitions, and no key of one column" }
+        found.push(r)
+    }
+    let known: Vec<str> = [r.table.name.clone() for r in found if r.strange.is_empty()]
+    for row in rows_of("SELECT c.relname, t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = $HERE AND NOT t.tgisinternal ORDER BY 1, 2")? { out.apart.push("the trigger ${text_at(row, 1)} on ${text_at(row, 0)}") }
+    for row in rows_of("SELECT p.proname FROM pg_proc p WHERE p.pronamespace = $HERE AND ${not_from_extension("pg_proc", "p.oid")} ORDER BY 1")? { out.apart.push("the function ${text_at(row, 0)}") }
+    for r in found { for s in r.renames { out.made.push(s.clone()) } }
+    for r in in_order(found) {
+        if !known.contains(r.table.name) {
+            out.unknown.push("the table ${r.table.name}: ${r.strange}")
+            continue
+        }
+        let table = r.table.clone()
+        for i in 0..table.columns.len() {
+            let .Some(there) = table.columns[i].references.clone() else { continue }
+            if known.contains(there.table) && is_name(there.column) { continue }
+            table.columns[i].references = .None
+            out.unknown.push("the foreign key ${normie.foreign_key_name(table.name, table.columns[i].name)} of ${table.name}")
+        }
+        out.tables.tables.push(table)
+    }
+    for line in make_all(found) { out.made.push(line.clone()) }
+    out
+}
+fn not_from_extension(catalog: str, oid: str) -> str { "NOT EXISTS (SELECT 1 FROM pg_depend WHERE classid = '$catalog'::REGCLASS AND objid = $oid AND deptype = 'e')" }
+
+/// A table, and the SQL for a database that doesn't have it.
+struct Relation {
+    table: normie.Table,
+    /// Why it can't be a model, if it can't.
+    strange: str,
+    /// The lines inside `CREATE TABLE (..)`.
+    lines: Vec<str>,
+    partition_by: str,
+    /// Sequences that it counts with, first, and its indexes, last.
+    before: Vec<str>,
+    after: Vec<str>,
+    keys: Vec<ForeignKey>,
+    /// Gives constraints the names that normie looks for.
+    renames: Vec<str>,
+}
+struct ForeignKey { name: str, to: str, sql: str }
+
+fn read_relation(oid: i64, name: str, partition_by: str, mut out: Found) -> Relation needs { sql.Db } fails { sql.Error } {
+    let r = Relation { table: normie.Table { name: name.clone(), columns: [], indexes: [] }, strange: "", lines: [], partition_by: partition_by.clone(), before: [], after: [], keys: [], renames: [] }
+    let rows = rows_of("SELECT conname, contype::TEXT, pg_get_constraintdef(oid, TRUE), ${names_of("conkey", "conrelid")}, (SELECT relname FROM pg_class WHERE oid = confrelid AND relnamespace = $HERE), ${names_of("confkey", "confrelid")}, confdeltype::TEXT, confupdtype::TEXT, condeferrable FROM pg_constraint WHERE conrelid = $oid AND contype IN ('p', 'f', 'c', 'x') ORDER BY conname")?
+    let taken: Vec<str> = [text_at(row, 0) for row in rows]
+    let key = ""
+    for row in rows { if text_at(row, 1) == "p" && !text_at(row, 3).contains(BETWEEN) { key = text_at(row, 3) } }
+    for row in rows_of("SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attidentity::TEXT, a.attgenerated::TEXT, pg_get_expr(d.adbin, d.adrelid), t.typnamespace = 'pg_catalog'::REGNAMESPACE, CASE WHEN a.attcollation <> t.typcollation THEN a.attcollation::REGCOLLATION::TEXT END, CASE WHEN t.typtype = 'd' THEN format_type(t.typbasetype, t.typtypmod) END FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE a.attrelid = $oid AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum")? {
+        read_column(row, key, mut r, mut out)?
+    }
+    for row in rows {
+        let (constraint, kind, made, columns) = (text_at(row, 0), text_at(row, 1), text_at(row, 2), text_at(row, 3))
+        let single = !columns.contains(BETWEEN)
+        let usual = match kind {
+            "p" => normie.primary_key_name(name)
+            "f" => normie.foreign_key_name(name, columns)
+            _ => ""
+        }
+        if kind is "c" | "x" { out.unknown.push("${if kind == "c" { "CHECK" } else { "EXCLUDE" }} in $name") }
+        if kind != "f" {
+            if kind == "p" && constraint != usual { rename(mut r, constraint, usual) }
+            r.lines.push("CONSTRAINT ${quoted(if kind == "p" { usual } else { constraint })} $made")
+            continue
+        }
+        let there = text_at(row, 4)
+        let at: Option<u64> = place_of(r.table, columns)
+        let known = false
+        // A second foreign key of the same column can't have the usual name as well.
+        if at is .Some(i) && single && !there.is_empty() && r.table.columns[i].references.is_none() && (constraint == usual || !taken.contains(usual)) {
+            let then = match text_at(row, 6) {
+                "c" => "cascade"
+                "n" => "set null"
+                _ => ""
+            }
+            r.table.columns[i].references = .Some(normie.Target { table: there.clone(), column: text_at(row, 5), on_delete: then })
+            if constraint != usual { rename(mut r, constraint, usual) }
+            known = true
+            if text_at(row, 6) == "d" { out.unknown.push("ON DELETE SET DEFAULT in $name") }
+            if text_at(row, 7) != "a" { out.unknown.push("ON UPDATE in $name") }
+            if truth_at(row, 8) { out.unknown.push("DEFERRABLE in $name") }
+        } else { out.unknown.push("the foreign key $constraint of $name") }
+        r.keys.push(ForeignKey { name: if known { usual } else { constraint }, to: if there.is_empty() { "another schema" } else { there }, sql: made.replace(" NOT VALID", "") })
+    }
+    // One that no model can say stays out: then normie leaves it alone.
+    for row in rows_of("SELECT i.relname, x.indisunique, x.indisprimary, pg_get_indexdef(x.indexrelid, 0, TRUE), ${names_of("x.indkey::INT2[]", "x.indrelid")}, x.indpred IS NULL AND x.indexprs IS NULL AND am.amname = 'btree' AND x.indnatts = x.indnkeyatts AND 0 = ALL (x.indoption::INT2[]) AND NOT EXISTS (SELECT 1 FROM pg_opclass o WHERE o.oid = ANY (x.indclass::OID[]) AND NOT o.opcdefault) FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_am am ON am.oid = i.relam WHERE x.indrelid = $oid AND NOT x.indisexclusion ORDER BY i.relname")? {
+        let (index, unique, made) = (text_at(row, 0), truth_at(row, 1), text_at(row, 3))
+        let columns: Vec<str> = text_at(row, 4).split(BETWEEN)
+        let primary = truth_at(row, 2)
+        if primary {
+            if columns.len() == 1 { continue }
+            index = normie.primary_key_name(name)
+        } else { r.after.push(unless_there(made)) }
+        let plain = truth_at(row, 5) && !made.contains("NULLS NOT DISTINCT") && !columns.any({ c => place_of(r.table, c).is_none() })
+        if plain { r.table.indexes.push(normie.Index { name: index, columns, unique }) } else { out.unknown.push("the index $index") }
+    }
+    r
+}
+/// The names behind the numbers of columns, in their order.
+fn names_of(numbers: str, table: str) -> str { "(SELECT string_agg(attname, '$BETWEEN' ORDER BY place) FROM unnest($numbers) WITH ORDINALITY AS k(number, place) JOIN pg_attribute ON attrelid = $table AND attnum = k.number)" }
+fn place_of(t: normie.Table, column: str) -> Option<u64> {
+    for i in 0..t.columns.len() { if t.columns[i].name == column { return .Some(i) } }
+    .None
+}
+fn truth_at(row: sql.Record, i: u64) -> bool { row.vals[i] == .Bool(true) }
+
+fn read_column(row: sql.Record, key: str, mut r: Relation, mut out: Found) needs { sql.Db } fails { sql.Error } {
+    let (name, kind, required) = (text_at(row, 0), text_at(row, 1), truth_at(row, 2))
+    let (identity, generated, default, collation) = (text_at(row, 3), text_at(row, 4), text_at(row, 5), text_at(row, 7))
+    let is_key = name == key
+    let line = "${quoted(name)} $kind"
+    if !collation.is_empty() {
+        line.push(" COLLATE $collation")
+        out.unknown.push("COLLATE in ${r.table.name}")
+    }
+    if !generated.is_empty() {
+        r.lines.push("$line GENERATED ALWAYS AS ($default) ${if generated == "s" { "STORED" } else { "VIRTUAL" }}")
+        out.unknown.push("the column $name of ${r.table.name}, which is worked out from others")
+        return
+    }
+    let counts = !identity.is_empty() || default.starts_with("nextval(")
+    // The values of a domain come as those of the type that it's made of.
+    let below = text_at(row, 8)
+    if !below.is_empty() { out.unknown.push("the domain $kind in ${r.table.name}") }
+    let stored = if !below.is_empty() { short_type(below) } else if truth_at(row, 6) { short_type(kind) } else { kind.clone() }
+    let whole = stored is "SMALLINT" | "INTEGER" | "BIGINT"
+    let shown = ""
+    if counts && (is_key && whole || !identity.is_empty()) {
+        // `SERIAL` is the old way to say the same.
+        line.push(" GENERATED ${if identity == "a" { "ALWAYS" } else { "BY DEFAULT" }} AS IDENTITY")
+        if identity == "a" { out.unknown.push("GENERATED ALWAYS in ${r.table.name}") }
+        if !is_key { out.unknown.push("the numbers in $name of ${r.table.name}") }
+    } else if !default.is_empty() {
+        if counts && between(default, "nextval('", "'::regclass)") is .Some(sequence) { r.before.push("CREATE SEQUENCE IF NOT EXISTS ${sequence.replace("''", "'")};") }
+        shown = default_of(without_type(default), stored)
+        if required { line.push(" NOT NULL") }
+        line.push(" DEFAULT $default")
+    } else if required { line.push(" NOT NULL") }
+    r.lines.push(line)
+    if !is_name(name) {
+        out.unknown.push("the column $name of ${r.table.name}: $NO_NAME")
+        return
+    }
+    let points = !rows_of("SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass(${text_in_sql(quoted(r.table.name))}) AND contype = 'f' AND ${names_of("conkey", "conrelid")} = ${text_in_sql(name)}")?.is_empty()
+    r.table.columns.push(normie.TableColumn { name, stored, optional: !required, key: is_key, default: shown, references: .None, given: is_key && whole && !counts && !points })
+}
+fn text_in_sql(text: str) -> str { "'${text.replace("'", "''")}'" }
+
+/// `'fine'` for `'fine'::"Mood"`, which is how PostgreSQL remembers it.
+fn without_type(default: str) -> str {
+    if std.text.ascii_lower_str(default).starts_with("null::") { return "" }
+    if is_wrapped(default) {
+        let inside = default[1..default.len() - 1].clone()
+        return if normie.is_plain(inside) { inside } else { default.clone() }
+    }
+    if !default.starts_with("'") { return default.clone() }
+    let end: u64 = 1
+    while end < default.len() {
+        if default.byte(end) == '\'' {
+            if end + 1 == default.len() || default.byte(end + 1) != '\'' { break }
+            end += 1
+        }
+        end += 1
+    }
+    let rest = default[std.num.min(end + 1, default.len())..default.len()]
+    if !rest.starts_with("::") || rest[2..rest.len()].contains("::") || rest.contains(" || ") || rest.contains("'") { return default.clone() }
+    default[0..end + 1].clone()
+}
+
+/// The name of a type as people write it: `VARCHAR(20)` for `character varying(20)`.
+fn short_type(kind: str) -> str {
+    let out = kind.clone()
+    for (long, short) in [("character varying", "varchar"), ("character", "char"), ("bit varying", "varbit")] {
+        if out.starts_with(long) { out = "$short${out[long.len()..out.len()]}" }
+    }
+    for name in ["timestamp", "time"] {
+        // `timestamp(3) with time zone`
+        if !out.starts_with("$name(") && !out.starts_with("$name ") { continue }
+        out = if out.contains(" with time zone") { out.replace(name, "${name}tz").replace(" with ${name}tz zone", "").replace(" with time zone", "") } else { out.replace(" without time zone", "") }
+    }
+    std.text.ascii_upper_str(out)
+}
+
+fn rename(mut r: Relation, from: str, to: str) {
+    let table = quoted(r.table.name)
+    r.renames.push("DO $$$$ BEGIN\n    IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass(${text_in_sql(table)}) AND conname = ${text_in_sql(from)}) THEN\n        ALTER TABLE $table RENAME CONSTRAINT ${quoted(from)} TO ${quoted(to)};\n    END IF;\nEND $$$$;")
+}
+
+/// Those that others point at first, where that's possible.
+fn in_order(found: Vec<Relation>) -> Vec<Relation> {
+    let out: Vec<Relation> = []
+    let waiting = found.clone()
+    while !waiting.is_empty() {
+        let next: u64 = 0
+        for i in 0..waiting.len() {
+            let r = waiting[waiting.len() - 1 - i]
+            if !r.keys.any({ k => k.to != r.table.name && waiting.any({ w => w.table.name == k.to }) }) { next = waiting.len() - 1 - i }
+        }
+        let name = waiting[next].table.name.clone()
+        out.push(waiting[next].clone())
+        waiting = [w.clone() for w in waiting if w.table.name != name]
+    }
+    out
+}
+/// SQL that makes everything that isn't there.
+fn make_all(found: Vec<Relation>) -> Vec<str> {
+    let out: Vec<str> = []
+    let made: Vec<str> = []
+    let later: Vec<str> = []
+    for r in in_order(found) {
+        for s in r.before { out.push(s.clone()) }
+        let lines = r.lines.clone()
+        for k in r.keys {
+            let table = quoted(r.table.name)
+            if made.contains(k.to) || k.to == "another schema" { lines.push("CONSTRAINT ${quoted(k.name)} ${k.sql}") } else {
+                later.push("DO $$$$ BEGIN\n    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass(${text_in_sql(table)}) AND conname = ${text_in_sql(k.name)}) THEN\n        ALTER TABLE $table ADD CONSTRAINT ${quoted(k.name)} ${k.sql};\n    END IF;\nEND $$$$;")
+            }
+        }
+        let how = if r.partition_by.is_empty() { "" } else { " PARTITION BY ${r.partition_by}" }
+        out.push("CREATE TABLE IF NOT EXISTS ${quoted(r.table.name)} (\n    ${std.text.join(lines, ",\n    ")}\n)$how;")
+        for s in r.after { out.push(s.clone()) }
+        made.push(r.table.name.clone())
+    }
+    for s in later { out.push(s.clone()) }
+    out
+}

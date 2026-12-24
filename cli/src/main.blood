@@ -1,7 +1,7 @@
-/// `normie migrate`, `normie status` and `normie adopt`.
+/// `normie migrate`, `normie status`, `normie adopt` and `normie generate`.
 namespace normie.cli
 
-const VERSION: str = "0.2.0"
+const VERSION: str = "0.3.0"
 
 const HELP: str = """
 normie writes migrations: the SQL that makes and changes the tables of your models.
@@ -9,7 +9,9 @@ Run it in the folder of your package, or anywhere inside.
 
   normie migrate [NAME]   Compare the models with the last migration, and write the next one
   normie status           Say what changed since the last migration. Exits with 1 if anything did
-  normie adopt FILE       Start from the tables that are in this SQLite file already
+  normie adopt DATABASE   Start from the tables that are in a database already. It's a file of SQLite,
+                          or an address like postgres://me@localhost/shop
+  normie generate         Write models for the tables that have none, as after `normie adopt`
   normie help
   normie version
 
@@ -38,7 +40,7 @@ pub fn main() -> u8 {
 
 /// The status to exit with.
 fn run(args: Vec<str>) -> u8
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Halt, std.sys.IoError } {
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { Halt, std.sys.IoError } {
     let verb = if args.is_empty() { "help" } else { args[0].clone() }
     for a in args { if a is "-h" | "--help" { verb = "help" } }
     let rest = if args.is_empty() { [] } else { args.slice(1, args.len()) }
@@ -56,15 +58,27 @@ fn run(args: Vec<str>) -> u8
         }
         "migrate" => {
             let project = find_project()?
-            write_migration(project, read_models(project)?, std.text.join(rest, " "))?
+            let folder = read_folder(project)?
+            let typed = Typed.new()
+            let database = database_of(project, folder, mut typed)?
+            write_migration(project, folder, read_models(project, database)?, std.text.join(rest, " "), mut typed)?
             0
         }
         "status" => {
             let project = find_project()?
-            if show_changes(project, read_models(project)?)? { 1 } else { 0 }
+            let folder = read_folder(project)?
+            let typed = Typed.new()
+            let database = database_of(project, folder, mut typed)?
+            if show_changes(folder, read_models(project, database)?) { 1 } else { 0 }
+        }
+        "generate" => {
+            if !rest.is_empty() { fail Halt { why: "`normie generate` takes nothing else: it writes models for the tables of the last migration." } }
+            let project = find_project()?
+            generate(project, read_folder(project)?)?
+            0
         }
         "adopt" => {
-            if rest.len() != 1 { fail Halt { why: "Which file is it? `normie adopt bot.db`" } }
+            if rest.len() != 1 { fail Halt { why: "Which database is it? `normie adopt bot.db`, or `normie adopt postgres://me@localhost/shop`" } }
             adopt(find_project()?, rest[0])?
             0
         }
