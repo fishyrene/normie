@@ -5,7 +5,7 @@ An ORM for [Blood](https://github.com/anomalyco/blood), somewhere between Drizzl
 > [!WARNING]
 > **Don't rely on it in production yet.** Blood is pre-alpha, and its cryptography and TLS are unaudited.
 
-Made with Blood 0.0.21, for SQLite and [PostgreSQL](#postgresql).
+Made with Blood 0.0.23, for SQLite and [PostgreSQL](#postgresql).
 
 ## Adding it
 
