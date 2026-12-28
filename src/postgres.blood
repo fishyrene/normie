@@ -21,12 +21,12 @@ priv fn postgres_steps(old: Schema, new: Schema, answers: Answers) -> Vec<Step> 
     }
     // Before anything is made: the names of indexes are taken in the whole schema.
     for t in change.changed() {
-        for i in (now.find(t.name) ?? t).indexes {
+        for i in (now.find(t.name) ?? t.clone()).indexes {
             if !t.indexes.contains(i) && change.indexes.lookup(i.name).is_none() { out.push(Step { what: "- index ${i.name}", sql: drop_index(t.name, i) }) }
         }
     }
     for t in change.changed() {
-        for i in (now.find(t.name) ?? t).indexes {
+        for i in (now.find(t.name) ?? t.clone()).indexes {
             if change.indexes.lookup(i.name) is .Some(name) { out.push(Step { what: "~ index ${i.name} is called $name now", sql: "ALTER INDEX ${quoted(i.name)} RENAME TO ${quoted(name)};" }) }
         }
     }

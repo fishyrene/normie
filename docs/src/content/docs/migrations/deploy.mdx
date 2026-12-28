@@ -1,0 +1,78 @@
+---
+title: Deploy
+description: Your program carries its migrations with it, so deploying means copying one file and starting it.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+The migrations are part of your program. There's no folder to copy along, and no command to run on the server.
+
+## Build it
+
+```sh
+blood build blog.main -o blog
+```
+
+`blog` is one executable, with your migrations inside. On SQLite, the database engine is in there too.
+
+It runs on the kind of system that you built it on. For another one, build it there or in CI, or see [Blood's targets](https://github.com/anomalyco/blood/blob/HEAD/docs/targets.md).
+
+## Copy it and start it
+
+```sh
+scp blog me@server:blog/
+ssh me@server 'cd blog && ./blog'
+```
+
+`normie.migrate(MIGRATIONS)?` runs what this database doesn't have yet, before anything else happens. When a migration fails, none of them is applied, and your program gets the error instead of half a database.
+
+<Tabs syncKey="database">
+<TabItem label="SQLite">
+
+The database is the file that you open, seen from the folder where the program starts. While it runs, SQLite also keeps `blog.db-wal` next to it, with what was written last. Leave that file alone, and don't copy the one without the other.
+
+</TabItem>
+<TabItem label="PostgreSQL">
+
+Start as many copies as you like. One of them runs the migrations, and the others wait until it's done.
+
+While the new version starts, the old one may still be running. If a migration removes or renames something that the old one uses, do it in two steps: first deploy a version that doesn't use it, then one with the migration.
+
+When a migration fails, `sql.pg.Pg.last_server_error()` says what PostgreSQL thinks of it.
+
+</TabItem>
+</Tabs>
+
+## Back up first
+
+There's no way back from a migration. Before you deploy one that removes something, make a backup:
+
+<Tabs syncKey="database">
+<TabItem label="SQLite">
+
+Stop the program, then copy the file, with its `-wal` if there still is one:
+
+```sh
+mkdir before
+cp blog.db* before/
+```
+
+</TabItem>
+<TabItem label="PostgreSQL">
+
+```sh
+pg_dump blog > blog-before.sql
+```
+
+</TabItem>
+</Tabs>
+
+## In CI
+
+`normie status` exits with 1 when the models changed and nobody wrote the migration. Run it next to your tests:
+
+```sh
+blood check
+blood test
+normie status
+```

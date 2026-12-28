@@ -1,0 +1,213 @@
+---
+title: Quickstart with SQLite
+description: Make a new Blood program that keeps its data in a SQLite file, from nothing to the first query.
+---
+
+import { FileTree } from '@astrojs/starlight/components';
+
+You'll make a small blog that keeps its posts in a file. SQLite is part of the program, so there's no database to install.
+
+## Before you start
+
+You need Blood 0.0.26 or newer, and Git. [Blood's README](https://github.com/anomalyco/blood#get-started) says how to install it on your system. Check that it's there:
+
+```sh
+blood --version
+```
+
+## 1. Install the command
+
+`normie` is a command that writes migrations. Build it from a clone of the repository, into a folder of your `PATH`:
+
+```sh
+git clone https://github.com/fishyrene/normie
+cd normie
+mkdir -p ~/.local/bin
+blood build normie.cli.main -o ~/.local/bin/normie
+cd ..
+```
+
+```sh
+normie version
+```
+
+If your shell can't find it, `~/.local/bin` isn't in your `PATH` yet. Add it with `export PATH="$HOME/.local/bin:$PATH"`.
+
+## 2. Create a package
+
+```sh
+blood new blog
+cd blog
+```
+
+Replace `package.blood` with this. It adds normie, Blood's own `sql` package, and SQLite:
+
+```blood title="package.blood"
+Package {
+    name: "blog"
+    entry: "blog.main"
+    deps: [
+        Dep {
+            name: "normie"
+            source: .Git {
+                url: "https://github.com/fishyrene/normie"
+                branch: "main"
+            }
+            caps: [.Clock]
+        }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
+```
+
+`caps` is what each package may touch: normie itself gets the clock and nothing else. Then download them:
+
+```sh
+blood pkg lock
+```
+
+## 3. Write your models
+
+A model is a struct for a table. Make a file for them:
+
+```blood title="models.blood"
+/// The tables.
+namespace blog
+
+@derive(normie.Model)
+@normie.Model(table: "users")
+struct User {
+    id: i64
+    name: str
+    bio: Option<str>
+}
+
+@derive(normie.Model)
+@normie.Model(table: "posts")
+struct Post {
+    id: i64
+    @normie.Model(references: "users.id", back: "posts") author_id: i64
+    title: str
+    views: i64 = 0
+}
+```
+
+- `id` is the key, because of its name. The database numbers the rows.
+- `bio` can be empty, because it's an `Option`.
+- `views` starts at 0.
+- `author_id` points at a user. From a post, that user is called `author`. From a user, the posts are called `posts`.
+
+## 4. Create the first migration
+
+```sh
+normie migrate
+```
+
+```text
+Looking at the models of blog...
+  + table users
+  + table posts
+
+Wrote migrations/0001_start.blood. Read it before your program runs it: after that it can't change any more.
+Your program runs it with this line, where it opens the database:
+
+  let _ = normie.migrate(MIGRATIONS)?
+```
+
+There is a new folder now. Keep all of it in Git:
+
+<FileTree>
+
+- main.blood
+- migrations
+  - 0001_start.blood the SQL that makes your tables
+  - all.blood `MIGRATIONS`, the list of all of them
+  - schema.json what your next change is compared with
+- models.blood
+- package.blood
+- package.lock
+
+</FileTree>
+
+## 5. Write and read
+
+Replace `main.blood` with this:
+
+```blood title="main.blood"
+namespace blog
+
+/// What the front page shows of a post.
+@derive(normie.Shape)
+@normie.Shape(of: Post.model)
+struct Article {
+    title: str
+    author: Byline
+}
+
+@derive(normie.Shape)
+@normie.Shape(of: User.model)
+struct Byline { name: str }
+
+fn run() -> str needs { sql.Db } fails { sql.Error } {
+    let _ = normie.migrate(MIGRATIONS)?
+
+    // Write something the first time.
+    if normie.find<User>().count()? == 0 {
+        let ada = User.create(User.New { name: "Ada" }).run()?
+        let hello = Post.New { author_id: ada.id, title: "Hello, Blood" }
+        let _ = Post.create(hello).run()?
+    }
+
+    // Read it back, with the author of each post.
+    let page = normie.find<Article>().order(Post.c().views.desc()).limit(10).all()?
+    let out = ""
+    for post in page {
+        out.push("${post.title}, by ${post.author.name}\n")
+    }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let text = try {
+            provide { sql.sqlite.Open("blog.db", .{}) } { run()? }
+        } catch { e => {
+            std.sys.Stdio.eprintln("The database said no: $e")
+            return 1
+        } }
+        std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}
+```
+
+Three things happen in `run`:
+
+1. `normie.migrate` makes the tables. It skips what ran before, so it can be there each time the program starts.
+2. `User.create` and `Post.create` write a row each, and return it with its new `id`.
+3. `normie.find<Article>()` reads what `Article` says: a title, and the author's name.
+
+## 6. Run it
+
+```sh
+blood run
+```
+
+```text
+Hello, Blood, by Ada
+```
+
+Run it again, and it says the same: the post is in `blog.db` now, next to your program. Add `blog.db*` to your `.gitignore`.
+
+If it says `The database said no: Error.MigrationMismatch`, you changed a migration that already ran. While you're trying things out, delete `blog.db` and run it again.
+
+## Next steps
+
+- [Change your models](/migrations/change-models/), and let normie write the next migration.
+- [Read rows](/queries/read/) and [filter them](/queries/filter/).
+- [Add relations](/schema/relations/), such as comments on a post.
+- [Deploy it](/migrations/deploy/), which means copying one file.

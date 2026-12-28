@@ -22,7 +22,7 @@ priv fn sqlite_steps(old: Schema, new: Schema, answers: Answers) -> Vec<Step> {
     }
     // Before anything is made: the names of indexes are taken in the whole database.
     for t in new.tables {
-        for i in (now.find(t.name) ?? t).indexes {
+        for i in (now.find(t.name) ?? t.clone()).indexes {
             if t.indexes.contains(i) || in_table(i) { continue }
             out.push(Step { what: "- index ${i.name}", sql: "DROP INDEX ${quoted(i.name)};" })
         }

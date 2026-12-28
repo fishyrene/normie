@@ -1,0 +1,460 @@
+/*
+ * The home page: flat fields of colour, and everything flush with the left edge of the cover.
+ * It looks the same in the light and the dark theme, like the cover does.
+ */
+
+:root {
+	--red: #cc4949;
+	--edge: max(1.5rem, 6.5vw);
+	--display: 'Red Hat Display Variable', system-ui, sans-serif;
+	--text: 'Red Hat Text Variable', system-ui, sans-serif;
+	--mono: 'Red Hat Mono Variable', ui-monospace, monospace;
+	color-scheme: light;
+}
+
+*,
+::before,
+::after {
+	box-sizing: border-box;
+	margin: 0;
+	padding: 0;
+}
+
+html {
+	background: var(--red);
+	-webkit-text-size-adjust: none;
+	text-size-adjust: none;
+}
+
+body {
+	font-family: var(--text);
+	font-size: clamp(1.0625rem, 0.95rem + 0.4vw, 1.3125rem);
+	line-height: 1.5;
+	-webkit-font-smoothing: antialiased;
+}
+
+ul {
+	list-style: none;
+}
+
+pre,
+code {
+	font-family: var(--mono);
+	font-weight: 500;
+}
+
+fieldset {
+	border: 0;
+	min-width: 0;
+}
+
+a {
+	color: inherit;
+	text-decoration-thickness: 0.09em;
+	text-underline-offset: 0.2em;
+}
+
+a:hover {
+	text-decoration-thickness: 0.18em;
+}
+
+:focus-visible {
+	outline: 3px solid currentColor;
+	outline-offset: 4px;
+}
+
+.hidden {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+}
+
+/* Fields */
+
+.field {
+	padding: clamp(4.5rem, 10vw, 10rem) var(--edge);
+}
+
+.red {
+	background: var(--red);
+	color: #000;
+}
+
+.white {
+	background: #fff;
+	color: #000;
+}
+
+.black {
+	background: #000;
+	color: #fff;
+}
+
+.words {
+	margin-bottom: clamp(2.5rem, 5vw, 5rem);
+}
+
+h2 {
+	max-width: 14em;
+	font-family: var(--display);
+	font-size: clamp(2.5rem, 6vw, 6.25rem);
+	font-weight: 900;
+	letter-spacing: -0.035em;
+	line-height: 0.98;
+	text-wrap: balance;
+}
+
+.words p {
+	max-width: 34em;
+	margin-top: 1.25em;
+	text-wrap: balance;
+}
+
+/* The cover */
+
+.cover {
+	padding-top: 1.75rem;
+	padding-bottom: clamp(2rem, 4vw, 4rem);
+}
+
+.cover nav {
+	display: flex;
+	justify-content: flex-end;
+	gap: 1.75rem;
+	font-weight: 600;
+}
+
+.cover nav a:not(:hover) {
+	text-decoration: none;
+}
+
+.wordmark {
+	display: block;
+	width: clamp(15rem, 46vw, 56rem);
+	height: auto;
+	margin-top: clamp(3.5rem, 8vw, 8.5rem);
+}
+
+.tagline {
+	max-width: 12.5em;
+	margin-top: 0.55em;
+	font-family: var(--display);
+	font-size: clamp(1.875rem, 3.9vw, 4.25rem);
+	font-weight: 700;
+	letter-spacing: -0.015em;
+	line-height: 1.02;
+}
+
+.actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 1rem 2rem;
+	margin-top: 2.25rem;
+	font-weight: 600;
+}
+
+.button {
+	padding: 0.8em 1.5em;
+	background: #000;
+	color: #fff;
+	text-decoration: none;
+}
+
+.button:hover {
+	background: #fff;
+	color: #000;
+}
+
+/* Taking fields out of a struct */
+
+.ask {
+	padding-top: clamp(4rem, 9vw, 9rem);
+}
+
+.demo {
+	display: grid;
+	grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+	gap: 3rem 5vw;
+	align-items: start;
+}
+
+.demo .code {
+	font-size: clamp(1rem, 1.7vw, 1.75rem);
+	line-height: 1.6;
+}
+
+.demo pre {
+	overflow-x: auto;
+}
+
+.demo label {
+	display: flex;
+	align-items: center;
+	gap: 0.7em;
+	width: fit-content;
+	padding-right: 0.5em;
+	font-family: var(--mono);
+	font-weight: 700;
+	cursor: pointer;
+}
+
+.demo input {
+	appearance: none;
+	flex: none;
+	width: 0.85em;
+	height: 0.85em;
+	margin-left: 0.85em;
+	border: 0.13em solid #000;
+	font-size: inherit;
+	cursor: pointer;
+}
+
+.demo input:checked {
+	background: #000;
+}
+
+.demo label:hover {
+	background: rgb(0 0 0 / 0.12);
+}
+
+.demo input:not(:checked) + span {
+	font-weight: 500;
+	text-decoration: line-through;
+	text-decoration-thickness: 0.1em;
+}
+
+.result {
+	font-size: clamp(1.0625rem, 1.5vw, 1.5rem);
+	line-height: 1.4;
+}
+
+.result li {
+	padding-bottom: 1.5em;
+}
+
+.result .title {
+	font-family: var(--display);
+	font-size: 1.6em;
+	font-weight: 800;
+	letter-spacing: -0.02em;
+	line-height: 1.2;
+}
+
+.result .comment {
+	padding-left: 1.25em;
+}
+
+.part {
+	display: grid;
+	grid-template-rows: 1fr;
+	transition:
+		grid-template-rows 0.22s ease-out,
+		opacity 0.22s ease-out,
+		visibility 0.22s;
+}
+
+.part > * {
+	min-height: 0;
+	overflow: hidden;
+}
+
+.part.gone {
+	grid-template-rows: 0fr;
+	opacity: 0;
+	visibility: hidden;
+}
+
+.cost {
+	padding-top: 1em;
+	border-top: 3px solid #000;
+}
+
+/* A model next to its SQL */
+
+.switch {
+	display: flex;
+	gap: 1.75rem;
+	margin-bottom: 2rem;
+	font-weight: 600;
+}
+
+.switch label {
+	cursor: pointer;
+}
+
+.switch input {
+	position: absolute;
+	opacity: 0;
+}
+
+.switch span {
+	display: block;
+	padding: 0.15em 0;
+	border-bottom: 4px solid transparent;
+}
+
+.switch label:hover span {
+	border-color: #ccc;
+}
+
+.switch input:checked + span {
+	border-color: var(--red);
+}
+
+.switch input:focus-visible + span {
+	outline: 3px solid #000;
+	outline-offset: 4px;
+}
+
+.rows {
+	font-size: clamp(0.8125rem, 1.15vw, 1.1875rem);
+	line-height: 1.55;
+}
+
+.row {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+	column-gap: 3vw;
+	align-items: end;
+	padding: 0.5em 0;
+	border-top: 1px solid #d9d4d4;
+}
+
+.row:last-child {
+	border-bottom: 1px solid #d9d4d4;
+}
+
+.row pre {
+	white-space: pre-wrap;
+}
+
+.row pre:first-child {
+	font-weight: 700;
+}
+
+.row .sql {
+	/* A long line goes on below its own start, not below the brace. */
+	padding-left: 6ch;
+	text-indent: -6ch;
+	color: #9f2626;
+}
+
+.pairs:has([value='sqlite']:checked) .postgres,
+.pairs:has([value='postgres']:checked) .sqlite {
+	display: none;
+}
+
+/* What the compiler says */
+
+.mistakes {
+	display: grid;
+	gap: clamp(2.5rem, 4vw, 4rem);
+}
+
+.mistakes .wrong {
+	display: block;
+	font-size: clamp(1.0625rem, 2.5vw, 2.5rem);
+	line-height: 1.5;
+	overflow-wrap: anywhere;
+}
+
+.mistakes em {
+	font-style: normal;
+	text-decoration: underline wavy var(--red);
+	text-decoration-skip-ink: none;
+	text-decoration-thickness: 0.1em;
+	text-underline-offset: 0.22em;
+}
+
+.mistakes p {
+	margin-top: 0.5em;
+	color: #ff9a95;
+	font-family: var(--mono);
+	font-size: clamp(0.9375rem, 1.25vw, 1.25rem);
+}
+
+/* Deploying */
+
+.steps pre {
+	margin-bottom: 1.5em;
+	font-size: clamp(1.0625rem, 2.5vw, 2.5rem);
+	font-weight: 700;
+	line-height: 1.5;
+	white-space: pre-wrap;
+}
+
+.steps p {
+	max-width: 36em;
+	margin-top: 1em;
+}
+
+.steps a {
+	font-weight: 600;
+}
+
+/* Where to start */
+
+.start {
+	padding-bottom: clamp(3rem, 6vw, 6rem);
+}
+
+.start ul {
+	display: grid;
+	gap: clamp(1.75rem, 3vw, 3rem);
+	margin-top: clamp(1.5rem, 3vw, 3rem);
+}
+
+.start li a {
+	font-family: var(--display);
+	font-size: clamp(1.875rem, 3.9vw, 4.25rem);
+	font-weight: 700;
+	letter-spacing: -0.02em;
+	line-height: 1.1;
+	text-decoration-thickness: 0.06em;
+	text-underline-offset: 0.12em;
+}
+
+.start li p {
+	margin-top: 0.5em;
+}
+
+.young {
+	max-width: 34em;
+	margin-top: clamp(3rem, 6vw, 6rem);
+	font-weight: 600;
+}
+
+footer.field {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.5rem 1.75rem;
+	padding-block: 0 2.5rem;
+	font-weight: 600;
+}
+
+@media (max-width: 48rem) {
+	.tagline {
+		text-wrap: balance;
+	}
+
+	.demo {
+		grid-template-columns: minmax(0, 1fr);
+	}
+}
+
+@media (max-width: 62rem) {
+	.row {
+		grid-template-columns: minmax(0, 1fr);
+		row-gap: 0.15em;
+		padding: 0.75em 0;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.part {
+		transition: none;
+	}
+}

@@ -1,0 +1,199 @@
+/* The docs, in the colours and type of the cover. The home page has styles of its own. */
+
+:root {
+	--normie-red: #cc4949;
+
+	--sl-font: 'Red Hat Text Variable';
+	--sl-font-mono: 'Red Hat Mono Variable';
+	--normie-display: 'Red Hat Display Variable', var(--__sl-font);
+
+	--sl-color-white: #ffffff;
+	--sl-color-gray-1: #efeded;
+	--sl-color-gray-2: #cdc8c8;
+	--sl-color-gray-3: #a39a9a;
+	--sl-color-gray-4: #5c5555;
+	--sl-color-gray-5: #373232;
+	--sl-color-gray-6: #1c1919;
+	--sl-color-black: #000000;
+
+	--sl-color-accent-low: #3d1414;
+	--sl-color-accent: #cc4949;
+	--sl-color-accent-high: #ff9a95;
+
+	--sl-color-bg-nav: var(--normie-red);
+	--sl-color-bg-sidebar: var(--sl-color-black);
+	--sl-color-bg-inline-code: var(--sl-color-gray-6);
+	--sl-color-hairline-shade: transparent;
+
+	/* Notes are plain, warnings ochre, and danger is our red. */
+	--sl-color-blue-low: #1c1919;
+	--sl-color-blue: #a39a9a;
+	--sl-color-blue-high: #efeded;
+	--sl-hue-orange: 38;
+	--sl-hue-red: 0;
+
+	--sl-shadow-sm: none;
+	--sl-shadow-md: none;
+	--sl-line-height: 1.65;
+	--sl-content-width: 48rem;
+}
+
+:root[data-theme='light'] {
+	--sl-color-white: #000000;
+	--sl-color-gray-1: #1a1717;
+	--sl-color-gray-2: #2e2a2a;
+	--sl-color-gray-3: #575050;
+	--sl-color-gray-4: #7d7575;
+	--sl-color-gray-5: #cbc5c5;
+	--sl-color-gray-6: #eeebeb;
+	--sl-color-gray-7: #f6f4f4;
+	--sl-color-black: #ffffff;
+
+	--sl-color-accent-low: #f9e3e2;
+	--sl-color-accent: #b32d2d;
+	--sl-color-accent-high: #7d1f1f;
+
+	--sl-color-bg-nav: var(--normie-red);
+	--sl-color-bg-inline-code: var(--sl-color-gray-7);
+	--sl-color-hairline-shade: transparent;
+
+	--sl-color-blue-low: #f6f4f4;
+	--sl-color-blue: #7d7575;
+	--sl-color-blue-high: #1a1717;
+}
+
+@media (min-width: 50em) {
+	:root {
+		--sl-text-h1: 3.25rem;
+		--sl-text-h2: 1.875rem;
+		--sl-text-h3: 1.375rem;
+		--sl-text-h4: 1.125rem;
+	}
+}
+
+/* Type */
+
+h1,
+.sl-markdown-content :is(h2, h3, h4) {
+	font-family: var(--normie-display);
+	font-weight: 800;
+	letter-spacing: -0.02em;
+	text-wrap: balance;
+}
+
+h1 {
+	font-weight: 900;
+	letter-spacing: -0.03em;
+	line-height: 1.05;
+}
+
+.sl-markdown-content h2:not(:first-child) {
+	margin-top: 3rem;
+}
+
+.sl-markdown-content :is(th, strong) {
+	font-weight: 700;
+}
+
+/* The bar at the top is red in both themes, with black on it. */
+
+header.header {
+	color: #000;
+}
+
+header.header :is(.social-icons a, starlight-theme-select label, starlight-theme-select select) {
+	color: #000;
+}
+
+header.header .social-icons::after {
+	border-color: rgb(0 0 0 / 0.35);
+}
+
+header.header button[data-open-modal] {
+	border-color: #000;
+	border-radius: 0;
+	background: transparent;
+	color: #000;
+}
+
+header.header button[data-open-modal] > kbd {
+	background: rgb(0 0 0 / 0.12);
+	color: #000;
+}
+
+header.header :is(a, button, select):focus-visible {
+	outline-color: #000;
+}
+
+/* The same on a phone, where the menu and the table of contents are up there too. */
+
+nav.sidebar > button.sl-menu-button,
+nav.sidebar > button.sl-menu-button:has(~ :popover-open) {
+	border-radius: 0;
+	background: #000;
+	color: #fff;
+}
+
+mobile-starlight-toc nav {
+	border-top-color: transparent;
+}
+
+mobile-starlight-toc summary {
+	color: #000;
+}
+
+mobile-starlight-toc summary .toggle {
+	border-color: #000;
+	border-radius: 0;
+	background: transparent;
+	color: #000;
+}
+
+mobile-starlight-toc summary .display-current {
+	color: #000;
+}
+
+/* Navigation */
+
+.sidebar-content .large {
+	font-family: var(--normie-display);
+	font-weight: 800;
+}
+
+.sidebar-content a[aria-current='page'],
+.sidebar-content a[aria-current='page']:is(:hover, :focus) {
+	border-radius: 0;
+	background: var(--normie-red);
+	color: #000;
+	font-weight: 700;
+}
+
+.pagination-links a {
+	border-radius: 0;
+}
+
+/* Tables have a lot of code in the first column, which shouldn't break in the middle of a word. */
+
+.sl-markdown-content :is(td, th) {
+	vertical-align: top;
+}
+
+.sl-markdown-content td:first-child code {
+	overflow-wrap: normal;
+}
+
+.sl-markdown-content :is(code, .starlight-aside, starlight-file-tree) {
+	border-radius: 0;
+}
+
+.sl-markdown-content :is(h2, h3, h4) code {
+	padding: 0;
+	background: none;
+	font-weight: 700;
+	letter-spacing: -0.03em;
+}
+
+.sl-markdown-content starlight-file-tree {
+	border: 0;
+	background: var(--sl-color-bg-inline-code);
+}

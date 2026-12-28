@@ -5,7 +5,7 @@ An ORM for [Blood](https://github.com/anomalyco/blood), somewhere between Drizzl
 > [!WARNING]
 > **Don't rely on it in production yet.** Blood is pre-alpha, and its cryptography and TLS are unaudited.
 
-Made with Blood 0.0.23, for SQLite and [PostgreSQL](#postgresql).
+Made with Blood 0.0.26, for SQLite and [PostgreSQL](#postgresql).
 
 ## Adding it
 
@@ -158,7 +158,6 @@ What is different from SQLite:
 - Numbers have sizes. An `i64` is a `BIGINT`, an `i32` an `INTEGER`, an `i16` a `SMALLINT`, and unsigned ones take the next bigger type. A sum that doesn't fit fails, and nothing is written.
 - For other types, use a `str` and say how it is `stored`: `"TIMESTAMPTZ"`, `"UUID"`, `"NUMERIC(10,2)"`, `"JSONB"`, `"TEXT[]"`, or an enum of your own. They arrive as text.
 - `like`, `contains` and `starts_with` care about upper and lower case. On SQLite they don't, for the letters A to Z.
-- Empty cells come last when you sort, and on SQLite first.
 - Rows that you create with a key of your own don't move the database's count. The next key it picks may be taken then, and `create` fails with `UniqueViolation`. Use `given` for keys that always come from you.
 - The names of tables and columns have 63 characters at most.
 
@@ -212,7 +211,7 @@ A relation you didn't ask for isn't in the struct, so there is nothing to forget
 | `.count()` | How many pass the filters, whatever the limit and offset |
 | `normie.get<S, i64>(5)` | The row with this key, as an `Option` |
 
-Rows come in the order you ask for, and then by key.
+Rows come in the order you ask for, and then by key. Empty cells come last, both with `asc` and with `desc`.
 
 ### Filters
 
@@ -306,7 +305,7 @@ sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
 - Related rows come in the order of their keys, all of them. A shape can't filter, sort or limit its relations yet.
 - A shape can't contain itself. For a tree, write a shape for each level.
 - Keys of more than one column aren't supported.
-- `Usage` means that a write makes no sense: nothing to `set`, a column set twice or from another table, or an empty filter.
+- `Usage` means that a write makes no sense: nothing to `set`, a column set twice or from another table, or an empty filter. Or that a table or column isn't there, as when `normie.migrate` didn't run.
 - SQLite turns a sum that doesn't fit in an `i64` into an `f64`, and PostgreSQL fails. Where numbers may get that far, filter with `le`.
 
 ## Working on it

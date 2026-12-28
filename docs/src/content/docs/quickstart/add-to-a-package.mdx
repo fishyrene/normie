@@ -1,0 +1,156 @@
+---
+title: Add normie to a package
+description: Add normie to a Blood program that you have already.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+For a Blood program that has no database yet. If it has one, [start from the database](/quickstart/existing-database/) instead.
+
+## 1. Install the command
+
+```sh
+git clone https://github.com/fishyrene/normie
+cd normie
+mkdir -p ~/.local/bin
+blood build normie.cli.main -o ~/.local/bin/normie
+```
+
+`~/.local/bin` has to be in your `PATH`. Any other folder in it works too.
+
+## 2. Add the dependencies
+
+Add these to your `package.blood`:
+
+<Tabs syncKey="database">
+<TabItem label="SQLite">
+
+```blood title="package.blood"
+deps: [
+    Dep {
+        name: "normie"
+        source: .Git {
+            url: "https://github.com/fishyrene/normie"
+            branch: "main"
+        }
+        caps: [.Clock]
+    }
+    Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+]
+grants: [
+    Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+]
+```
+
+</TabItem>
+<TabItem label="PostgreSQL">
+
+```blood title="package.blood"
+deps: [
+    Dep {
+        name: "normie"
+        source: .Git {
+            url: "https://github.com/fishyrene/normie"
+            branch: "main"
+        }
+        caps: [.Clock]
+    }
+    Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+]
+grants: [
+    Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
+    Grant { via: ["sql.pg", "tls"], caps: [.Fs] }
+    Grant { via: ["sql.pg", "pg", "tls.io"], caps: [.Fs, .Net] }
+]
+```
+
+There can be only one grant for each package at the end of a `via`. When you have one for `tls` or `tls.io` already, because of `http`, leave that one out here.
+
+</TabItem>
+</Tabs>
+
+In a workspace, `grants` go in `workspace.blood` instead. Then run:
+
+```sh
+blood pkg lock
+```
+
+:::note[Which version you get]
+`branch: "main"` follows normie as it changes, though `package.lock` keeps the version you have until you run `blood pkg update normie`. To stay on one commit, write `rev: "..."` with its full hash in place of `branch`.
+:::
+
+## 3. Write a model
+
+Put it where you like. A file of their own keeps models easy to find:
+
+```blood title="src/models.blood"
+/// The tables.
+namespace shop
+
+@derive(normie.Model)
+@normie.Model(table: "products")
+struct Product {
+    id: i64
+    name: str
+    price: i64
+}
+```
+
+The namespace is the one of your package. normie finds models by themselves, in every file of the package that isn't a test.
+
+## 4. Write the migration
+
+Run this in the folder of your package, or anywhere inside:
+
+```sh
+normie migrate
+```
+
+It writes `src/migrations`, or `migrations` when your package has no `src` folder.
+
+## 5. Open the database
+
+Queries need `sql.Db`, and you provide it once, near the start of your program:
+
+<Tabs syncKey="database">
+<TabItem label="SQLite">
+
+```blood
+provide { sql.sqlite.Open("shop.db", .{}) } {
+    let _ = normie.migrate(MIGRATIONS)?
+    serve()?
+}
+```
+
+</TabItem>
+<TabItem label="PostgreSQL">
+
+```blood
+let pool = sql.pg.Pool.open_url(url)?
+defer pool.close()
+provide { sql.pg.Pooled(pool) } {
+    let _ = normie.migrate(MIGRATIONS)?
+    serve()?
+}
+```
+
+</TabItem>
+</Tabs>
+
+Functions that read or write say so in their signature, and Blood passes the connection along:
+
+```blood
+fn cheapest() -> Vec<Product> needs { sql.Db } fails { sql.Error } {
+    normie.find<Product>().order(Product.c().price.asc()).limit(5).all()?
+}
+```
+
+The [SQLite](/quickstart/sqlite/#5-write-and-read) and [PostgreSQL](/quickstart/postgresql/#6-write-and-read) quickstarts have a whole `main` to copy, with its errors handled.
+
+## Next steps
+
+- [Models](/schema/models/) in more detail.
+- [How migrations work](/migrations/overview/).
+- [Test your code](/guides/testing/) with a database in memory.

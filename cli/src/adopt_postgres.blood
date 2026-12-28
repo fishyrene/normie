@@ -240,9 +240,10 @@ fn in_order(found: Vec<Relation>) -> Vec<Relation> {
     let waiting = found.clone()
     while !waiting.is_empty() {
         let next: u64 = 0
+        let names: Vec<str> = [w.table.name.clone() for w in waiting]
         for i in 0..waiting.len() {
             let r = waiting[waiting.len() - 1 - i]
-            if !r.keys.any({ k => k.to != r.table.name && waiting.any({ w => w.table.name == k.to }) }) { next = waiting.len() - 1 - i }
+            if !r.keys.any({ k => k.to != r.table.name && names.contains(k.to) }) { next = waiting.len() - 1 - i }
         }
         let name = waiting[next].table.name.clone()
         out.push(waiting[next].clone())

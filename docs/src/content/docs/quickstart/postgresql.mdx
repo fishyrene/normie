@@ -1,0 +1,249 @@
+---
+title: Quickstart with PostgreSQL
+description: Make a new Blood program that keeps its data in PostgreSQL, from nothing to the first query.
+---
+
+import { FileTree } from '@astrojs/starlight/components';
+
+You'll make a small blog that keeps its posts in PostgreSQL. If you only want to look around, [start with SQLite](/quickstart/sqlite/): it needs no server.
+
+## Before you start
+
+You need Blood 0.0.26 or newer, Git, and a PostgreSQL server that you can reach. [Blood's README](https://github.com/anomalyco/blood#get-started) says how to install Blood on your system. Check that it's there:
+
+```sh
+blood --version
+```
+
+## 1. Install the command
+
+`normie` is a command that writes migrations. Build it from a clone of the repository, into a folder of your `PATH`:
+
+```sh
+git clone https://github.com/fishyrene/normie
+cd normie
+mkdir -p ~/.local/bin
+blood build normie.cli.main -o ~/.local/bin/normie
+cd ..
+```
+
+```sh
+normie version
+```
+
+If your shell can't find it, `~/.local/bin` isn't in your `PATH` yet. Add it with `export PATH="$HOME/.local/bin:$PATH"`.
+
+## 2. Create a package
+
+```sh
+blood new blog
+cd blog
+```
+
+Replace `package.blood` with this. It adds normie, Blood's own `sql` package, and PostgreSQL:
+
+```blood title="package.blood"
+Package {
+    name: "blog"
+    entry: "blog.main"
+    deps: [
+        Dep {
+            name: "normie"
+            source: .Git {
+                url: "https://github.com/fishyrene/normie"
+                branch: "main"
+            }
+            caps: [.Clock]
+        }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    grants: [
+        Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { via: ["sql.pg", "tls"], caps: [.Fs] }
+        Grant { via: ["sql.pg", "pg", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+`caps` and `grants` are what each package may touch. PostgreSQL needs the network, and normie itself only gets the clock. Then download them:
+
+```sh
+blood pkg lock
+```
+
+## 3. Get a database
+
+Make an empty one on your server:
+
+```sh
+createdb blog
+```
+
+Put its address where the program can find it:
+
+```sh
+export DATABASE_URL="postgres://me@localhost/blog"
+```
+
+The whole form is `postgres://user:password@host:port/database`. The connection is encrypted when the server can do that, and then its certificate has to be valid. Add `?sslmode=require` to insist on encryption, or `?sslmode=disable` to do without.
+
+## 4. Write your models
+
+A model is a struct for a table. Make a file for them:
+
+```blood title="models.blood"
+/// The tables.
+namespace blog
+
+@derive(normie.Model)
+@normie.Model(table: "users")
+struct User {
+    id: i64
+    name: str
+    bio: Option<str>
+}
+
+@derive(normie.Model)
+@normie.Model(table: "posts")
+struct Post {
+    id: i64
+    @normie.Model(references: "users.id", back: "posts") author_id: i64
+    title: str
+    views: i64 = 0
+}
+```
+
+- `id` is the key, because of its name. The database numbers the rows.
+- `bio` can be empty, because it's an `Option`.
+- `views` starts at 0.
+- `author_id` points at a user. From a post, that user is called `author`. From a user, the posts are called `posts`.
+
+## 5. Create the first migration
+
+```sh
+normie migrate
+```
+
+```text
+Looking at the models of blog...
+  + table users
+  + table posts
+
+Wrote migrations/0001_start.blood. Read it before your program runs it: after that it can't change any more.
+Your program runs it with this line, where it opens the database:
+
+  let _ = normie.migrate(MIGRATIONS)?
+```
+
+It saw `sql.pg` in your `package.blood`, so the SQL is for PostgreSQL. This didn't touch your server: the command only writes files. Keep the new folder in Git, all of it:
+
+<FileTree>
+
+- main.blood
+- migrations
+  - 0001_start.blood the SQL that makes your tables
+  - all.blood `MIGRATIONS`, the list of all of them
+  - schema.json what your next change is compared with
+- models.blood
+- package.blood
+- package.lock
+
+</FileTree>
+
+## 6. Write and read
+
+Replace `main.blood` with this:
+
+```blood title="main.blood"
+namespace blog
+
+/// What the front page shows of a post.
+@derive(normie.Shape)
+@normie.Shape(of: Post.model)
+struct Article {
+    title: str
+    author: Byline
+}
+
+@derive(normie.Shape)
+@normie.Shape(of: User.model)
+struct Byline { name: str }
+
+fn run() -> str needs { sql.Db } fails { sql.Error } {
+    let _ = normie.migrate(MIGRATIONS)?
+
+    // Write something the first time.
+    if normie.find<User>().count()? == 0 {
+        let ada = User.create(User.New { name: "Ada" }).run()?
+        let hello = Post.New { author_id: ada.id, title: "Hello, Blood" }
+        let _ = Post.create(hello).run()?
+    }
+
+    // Read it back, with the author of each post.
+    let page = normie.find<Article>().order(Post.c().views.desc()).limit(10).all()?
+    let out = ""
+    for post in page {
+        out.push("${post.title}, by ${post.author.name}\n")
+    }
+    out
+}
+
+/// Runs the blog with a pool of connections to the database at `url`.
+fn with_database(url: str) -> str
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+    } fails { sql.Error } {
+    let pool = sql.pg.Pool.open_url(url)?
+    defer pool.close()
+    provide { sql.pg.Pooled(pool) } { run()? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let .Some(url) = std.sys.Env.var("DATABASE_URL") else {
+            std.sys.Stdio.eprintln("Set DATABASE_URL first.")
+            return 1
+        }
+        let text = try { with_database(url)? } catch { e => {
+            std.sys.Stdio.eprintln("The database said no: $e")
+            return 1
+        } }
+        std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}
+```
+
+Three things happen in `run`:
+
+1. `normie.migrate` makes the tables. It skips what ran before, so it can be there each time the program starts.
+2. `User.create` and `Post.create` write a row each, and return it with its new `id`.
+3. `normie.find<Article>()` reads what `Article` says: a title, and the author's name.
+
+Nothing in `run` is about PostgreSQL. The same function works on SQLite.
+
+## 7. Run it
+
+```sh
+blood run
+```
+
+```text
+Hello, Blood, by Ada
+```
+
+If it doesn't work:
+
+| It says | Because |
+|---|---|
+| `Set DATABASE_URL first.` | This terminal doesn't have the address yet. Go back to step 3 |
+| `Error.Connection` | Nothing answers at that address. Try the same one with `psql` |
+| `Error.MigrationMismatch` | You changed a migration that already ran. While you're trying things out, run `dropdb blog && createdb blog` |
+
+## Next steps
+
+- [Change your models](/migrations/change-models/), and let normie write the next migration.
+- [Read rows](/queries/read/) and [filter them](/queries/filter/).
+- [Add relations](/schema/relations/), such as comments on a post.
+- [What is different from SQLite](/reference/databases/), such as types and sorting.

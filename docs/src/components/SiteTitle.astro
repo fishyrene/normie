@@ -1,0 +1,17 @@
+---
+import Wordmark from './Wordmark.astro';
+const { siteTitleHref } = Astro.locals.starlightRoute;
+---
+
+<a href={siteTitleHref} class="site-title"><Wordmark class="wordmark" /></a>
+
+<style>
+	.site-title {
+		display: flex;
+		color: #000;
+	}
+	.site-title :global(.wordmark) {
+		height: 1.375rem;
+		width: auto;
+	}
+</style>
