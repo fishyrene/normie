@@ -7,9 +7,9 @@ import { dark, light } from './src/code-themes.mjs';
 
 const read = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url), 'utf8'));
 
-// The site is https://fishyrene.github.io/normie/. On a domain of its own, `base` would be empty.
-const site = 'https://fishyrene.github.io';
-const base = '/normie';
+// The site has a domain of its own. In a folder, such as fishyrene.github.io/normie, `base` would be `/normie`.
+const site = 'https://normie.bloodpkgs.org';
+const base = '';
 
 export default defineConfig({
 	site,

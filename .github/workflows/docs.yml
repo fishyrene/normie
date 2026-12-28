@@ -1,4 +1,4 @@
-# Builds docs/ and publishes it at https://fishyrene.github.io/normie/
+# Builds docs/ and publishes it at https://normie.bloodpkgs.org/
 name: Docs
 
 on:
