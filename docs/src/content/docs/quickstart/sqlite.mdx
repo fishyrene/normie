@@ -9,7 +9,7 @@ You'll make a small blog that keeps its posts in a file. SQLite is part of the p
 
 ## Before you start
 
-You need Blood 0.0.26 or newer, and Git. [Blood's README](https://github.com/anomalyco/blood#get-started) says how to install it on your system. Check that it's there:
+You need Blood 0.0.30 or newer, and Git. [Blood's README](https://github.com/anomalyco/blood#get-started) says how to install it on your system. Check that it's there:
 
 ```sh
 blood --version
@@ -56,10 +56,10 @@ Package {
             caps: [.Clock]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
     grants: [
-        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }
 ```

@@ -5,7 +5,7 @@ An ORM for [Blood](https://github.com/anomalyco/blood), somewhere between Drizzl
 > [!WARNING]
 > **Don't rely on it in production yet.** Blood is pre-alpha, and its cryptography and TLS are unaudited.
 
-Made with Blood 0.0.26, for SQLite and [PostgreSQL](#postgresql).
+Made with Blood 0.0.30, for SQLite and [PostgreSQL](#postgresql).
 
 ## Adding it
 
@@ -15,9 +15,9 @@ In `package.blood`, and then `blood pkg lock`:
 deps: [
     Dep { name: "normie", source: .Git { url: "https://github.com/fishyrene/normie", branch: "main" }, caps: [.Clock] }
     Dep { name: "sql", source: .Blood, caps: [.Clock] }
-    Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
 ]
-grants: [Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }]
+grants: [Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }]
 ```
 
 There is also a command, `normie`, which writes [migrations](#migrations). Build it from a clone of this repository, into a folder of your `PATH`:
@@ -129,25 +129,32 @@ deps: [
     Dep { name: "normie", source: .Git { url: "https://github.com/fishyrene/normie", branch: "main" }, caps: [.Clock] }
     Dep { name: "sql", source: .Blood, caps: [.Clock] }
     Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    Dep { name: "crypto", source: .Blood }
+    Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true, caps: [.Random] }
+    Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
 ]
 grants: [
-    Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
-    Grant { via: ["sql.pg", "tls"], caps: [.Fs] }
-    Grant { via: ["sql.pg", "pg", "tls.io"], caps: [.Fs, .Net] }
+    Grant { via: ["sql.pg", "pg"], source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    Grant { via: ["sql.pg", "pg", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
 ]
 ```
 
-There can be only one grant for each package at the end of a `via`. When you have one for `tls` or `tls.io` already, because of `http`, leave that one out here.
+There can be only one grant for each package at the end of a `via`. When you have one for `tls.io` already, because of `http`, leave that one out here.
 
 `normie migrate` sees which of the two your package uses, and writes the SQL for it. In the program:
 
 ```blood
-let pool = sql.pg.Pool.open_url("postgres://me@localhost/shop")?
-defer pool.close()
-provide { sql.pg.Pooled(pool) } {
-    let _ = normie.migrate(MIGRATIONS)?
+provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+    let pool = sql.pg.Pool.open_url("postgres://me@localhost/shop")?
+    defer pool.close()
+    provide { sql.pg.Pooled(pool) } {
+        let _ = normie.migrate(MIGRATIONS)?
+    }
 }
 ```
+
+`crypto.awslc` and `tls.awslc` take care of passwords and encrypted connections. They bring AWS-LC, a library written in C, which is why they have `allow_ffi`. Blood downloads it when you build.
 
 The connection is encrypted when the server can do that, and then its certificate has to be valid. `?sslmode=require` at the end of the address insists on it, and `?sslmode=disable` does without.
 

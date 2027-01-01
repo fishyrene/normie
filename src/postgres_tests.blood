@@ -26,7 +26,7 @@ fn start_over() needs { sql.Db } fails { sql.Error } {
 }
 
 test "queries on PostgreSQL" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
         let .Some(url) = address("queries") else { return without_server() }
         let pool = sql.pg.Pool.open_url(url)?
         defer pool.close()
@@ -61,7 +61,7 @@ test "queries on PostgreSQL" {
 }
 
 test "writes on PostgreSQL" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
         let .Some(url) = address("writes") else { return without_server() }
         let pool = sql.pg.Pool.open_url(url)?
         defer pool.close()
@@ -145,7 +145,7 @@ fn check_other_types() needs { sql.Db } fails { sql.Error } {
 
 test "random tables on PostgreSQL" (seed: u64) {
     let r = std.rand.seeded(seed)
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
         // Runs with other seeds go on at the same time.
         let name = "random_${std.sys.Process.pid()}_$seed"
         let (.Some(url), .Some(beside)) = (address(name), address("${name}_fresh")) else { return without_server() }
@@ -183,7 +183,7 @@ fn change(version: i64, old: Schema, new: Schema, given: [str]) -> Migration fai
 }
 
 test "migrations on PostgreSQL" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
         let .Some(url) = address("migrations") else { return without_server() }
         let pool = sql.pg.Pool.open_url(url)?
         defer pool.close()

@@ -59,7 +59,7 @@ fn others(a: str, b: str) -> str {
 fn all_of_it() -> str needs { sql.Db } fails { sql.Error } { text_at(rows_of(ALL)?[0], 0) }
 
 test "it reads a PostgreSQL database" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
         let .Some(url) = std.sys.Env.var("NORMIE_POSTGRES") else { return without_server() }
         let start = normie.Migration { version: 1, name: "start", up: "", database: .Postgres }
         let after = ""
@@ -136,4 +136,16 @@ without the view live_posts
             sql.exec_script("DROP SCHEMA normie_adopt CASCADE; DROP SCHEMA normie_adopt_new CASCADE")?
         }
     }
+}
+
+/// From Blood's own errors, so the test notices when they start to look different.
+fn refused(fault: tls.CertError) -> str { why_not_encrypted("${tls.Error.Cert { fault, depth: 0 }}").lines()[0].clone() }
+
+test "it says why a connection can't be encrypted" {
+    assert refused(.UnknownIssuer) == "The server answers, but its certificate isn't from anyone that this computer trusts."
+    assert refused(.NameMismatch) == "The server answers, but its certificate is for another name than the one in the address."
+    assert refused(.Expired) == "The server answers, but its certificate has expired."
+    assert refused(.BadSignature).starts_with("The server answers, but its certificate isn't valid: ")
+    assert why_not_encrypted("${tls.Error.Alert { code: 70, at: .ServerHello }}").contains("It needs TLS 1.3.")
+    assert why_not_encrypted("server refused SSL/TLS connection").starts_with("That server doesn't encrypt connections")
 }

@@ -36,10 +36,10 @@ deps: [
         caps: [.Clock]
     }
     Dep { name: "sql", source: .Blood, caps: [.Clock] }
-    Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
 ]
 grants: [
-    Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
 ]
 ```
 
@@ -58,15 +58,18 @@ deps: [
     }
     Dep { name: "sql", source: .Blood, caps: [.Clock] }
     Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    Dep { name: "crypto", source: .Blood }
+    Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true, caps: [.Random] }
+    Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
 ]
 grants: [
-    Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
-    Grant { via: ["sql.pg", "tls"], caps: [.Fs] }
-    Grant { via: ["sql.pg", "pg", "tls.io"], caps: [.Fs, .Net] }
+    Grant { via: ["sql.pg", "pg"], source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    Grant { via: ["sql.pg", "pg", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
 ]
 ```
 
-There can be only one grant for each package at the end of a `via`. When you have one for `tls` or `tls.io` already, because of `http`, leave that one out here.
+There can be only one grant for each package at the end of a `via`. When you have one for `tls.io` already, because of `http`, leave that one out here.
 
 </TabItem>
 </Tabs>
@@ -128,13 +131,17 @@ provide { sql.sqlite.Open("shop.db", .{}) } {
 <TabItem label="PostgreSQL">
 
 ```blood
-let pool = sql.pg.Pool.open_url(url)?
-defer pool.close()
-provide { sql.pg.Pooled(pool) } {
-    let _ = normie.migrate(MIGRATIONS)?
-    serve()?
+provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+    let pool = sql.pg.Pool.open_url(url)?
+    defer pool.close()
+    provide { sql.pg.Pooled(pool) } {
+        let _ = normie.migrate(MIGRATIONS)?
+        serve()?
+    }
 }
 ```
+
+`crypto.awslc` and `tls.awslc` take care of passwords and encrypted connections. They bring AWS-LC, a library written in C, which is why they have `allow_ffi`. Blood downloads it when you build.
 
 </TabItem>
 </Tabs>

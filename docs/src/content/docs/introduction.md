@@ -44,7 +44,7 @@ The compiler checks all of this. A shape that doesn't fit its table, a filter wi
 Blood is pre-alpha and changes often, and its cryptography and TLS are unaudited. normie is as young as that. Try it, build something small with it, and keep backups.
 :::
 
-These docs are for normie 0.3.0 and Blood 0.0.26.
+These docs are for normie 0.4.0 and Blood 0.0.30.
 
 ## Where to start
 

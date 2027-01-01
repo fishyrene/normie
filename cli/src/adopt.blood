@@ -4,7 +4,7 @@ namespace normie.cli
 /// Writes a first migration that makes the tables of a database, unless they are there already. So it
 /// changes nothing in that one, and a new one gets the same start. `from` is a file of SQLite, or the
 /// address of a PostgreSQL database.
-fn adopt(p: Project, from: str) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { Halt, std.sys.IoError } {
+fn adopt(p: Project, from: str) needs { crypto.Crypto, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls } fails { Halt, std.sys.IoError } {
     let folder = read_folder(p)?
     if !folder.files.is_empty() { fail Halt { why: "${p.folder} has migrations already, and adopting is for the first one." } }
     let postgres = is_address(from)
@@ -53,7 +53,7 @@ struct Found {
 
 /// Reads a copy, as opening a database already changes its files. What was written last may still be
 /// next to it, in its `-wal`.
-fn look_into(file: str) -> Found needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Halt, std.sys.IoError } {
+fn look_into(file: str) -> Found needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Halt, std.sys.IoError } {
     if !std.sys.Fs.exists(file)? { fail Halt { why: "There is no $file." } }
     let dir = std.r#test.TempDir.with_prefix("normie")?
     defer { dir.close_quiet() }

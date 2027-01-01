@@ -63,7 +63,8 @@ The database in memory is always SQLite. If your program uses PostgreSQL, most o
 ```blood
 fn on_a_server(name: str, url: str)
     needs {
-        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+        crypto.Crypto, tls.Tls
     } fails { sql.Error } {
     let pool = sql.pg.Pool.open_url("$url?options=-c%20search_path%3Dtest_$name")?
     defer pool.close()
@@ -75,5 +76,7 @@ fn on_a_server(name: str, url: str)
     }
 }
 ```
+
+The test that calls it provides `std.sys.Host`, and the same four layers of `crypto.awslc` and `tls.awslc` as [your program](/quickstart/postgresql/#6-write-and-read).
 
 Never point this at a database that you care about.

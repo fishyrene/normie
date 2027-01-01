@@ -46,12 +46,12 @@ const table = [
 	{ blood: '}', sqlite: ');', postgres: ');' },
 ];
 
-/** What Blood 0.0.26 says about each. The part between the bars is what is wrong. */
+/** What Blood 0.0.30 says about each. The part between the bars is what is wrong. */
 const mistakes = [
 	{ code: 'struct Byline { name: str, |bio: str| }', says: 'bio: users.bio is Option<str>, not str' },
 	{ code: 'Post.c().title.eq(|5|)', says: 'expected `str`, found `u64`' },
 	{ code: 'Post.c().|titel|.eq("Hello")', says: 'no `titel` field on blog.Post.Cols: did you mean `title`?' },
-	{ code: 'Post.create(|Post.New { author_id: 1 }|)', says: 'missing_struct_field: title' },
+	{ code: 'Post.create(|Post.New { author_id: 1 }|)', says: 'missing field `title: str` in `blog.Post.New`' },
 ].map(({ code, says }) => ({ parts: code.split('|'), says }));
 
 const starts = [

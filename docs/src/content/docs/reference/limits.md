@@ -18,4 +18,4 @@ description: What normie doesn't do yet, and what to do in the meantime.
 - A `find` is one query, and one more for each relation in the shape. A relation takes another query for every 4000 different keys.
 - They are separate queries, so another writer can get in between. Where that matters, use a [transaction](/queries/transactions/).
 - SQLite turns a sum that doesn't fit in an `i64` into an `f64`. Where numbers may get that far, filter with `le` first.
-- normie is written for Blood 0.0.26. Blood has no backward compatibility before 1.0, so a newer Blood may need a newer normie.
+- normie is written for Blood 0.0.30. Blood has no backward compatibility before 1.0, so a newer Blood may need a newer normie.

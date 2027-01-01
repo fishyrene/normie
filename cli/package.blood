@@ -1,13 +1,18 @@
 /// The command `normie`: it writes migrations.
 Package {
     name: "normie.cli"
-    version: "0.3.0"
+    version: "0.4.0"
     entry: "normie.cli.main"
     deps: [
         Dep { name: "normie", source: .Path { path: ".." }, caps: [.Clock] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true, caps: [.Random] }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
     ]
     test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
 }

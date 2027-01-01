@@ -1,6 +1,6 @@
 namespace normie.cli
 
-fn read_from(made: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
+fn read_from(made: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
     provide { sql.sqlite.Memory } {
         try {
             for one in made.split(";;") { let _ = sql.Db.run(.Auto, .Exec, one, [], 0)? }
@@ -157,7 +157,7 @@ broken d: 1 row without the row of a that it points at
 }
 
 test "it writes the start of a database that is there" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Disabled, tls.Disabled } {
         let dir = std.r#test.TempDir.new()?
         defer { dir.close_quiet() }
         let file = dir.join("old.db")?
